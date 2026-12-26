@@ -69,7 +69,8 @@ indexing/
   embed.py                   Coordinate embedding batches
 storage/
   prepared.py                Preparation manifest and source validation
-  embeddings.py              Chunk writer, collection metadata, lazy vector reader
+  embeddings.py              Memory-mapped .npy writer/store and collection metadata
+  vector_index.py            Tiered FAISS sidecar index builder and lazy reader
 retrieval/
   search.py                  One query vector → source scores → candidate clips
 investigation/
@@ -173,7 +174,7 @@ flowchart LR
 | --- | --- |
 | `packages/core/.../media/` | Understand video metadata, sample frames, read SRT files. |
 | `packages/core/.../indexing/` | Make fixed clip references, coordinate preparation, send evidence for embedding. |
-| `packages/core/.../storage/` | Save/reload prepared evidence and chunked vector files. |
+| `packages/core/.../storage/` | Save/reload prepared evidence, memory-mapped `.npy` vector collections, and FAISS sidecar indexes. |
 | `packages/core/.../retrieval/` | Turn one text query into scored sources and ranked clips. |
 | `packages/core/.../investigation/` | Coordinate the model, tools, context, notes, evidence pages, and answer review. |
 | `packages/core/.../contracts.py` | Define the objects passed between those pieces. |
@@ -547,22 +548,22 @@ Read [embedding_writer()][store.embedding_writer], then [EmbeddingWriter.append(
 
 | Component | What it does |
 | --- | --- |
-| `embedding_writer()` | Refuse an existing destination, determine expected IDs per channel, create a temporary sibling directory, construct the writer, and yield it. On exit, close the writer; the temporary-directory context removes unfinished work. |
-| `EmbeddingWriter.__init__()` | Hold the preparation, prompts, expected source IDs, per-channel row counts, filenames, empty buffers, and eventual model specification. |
-| `append(batch)` | Check that preparation, channel, instruction, source ordering, and model metadata agree. Convert returned vectors to CPU `float32`, copy rows into that channel's buffer, and flush full buffers. |
-| `_flush(channel)` | Save that buffer's used IDs and vectors into a `.pt` file, flush the file, record its checksum and row count, then reuse the buffer. |
-| `finish()` | Require all expected source rows, flush partial buffers, write `metadata.json`, rename the completed staging directory to the destination, and return collection metadata. |
+| `embedding_writer()` | Refuse an existing destination, determine expected IDs per channel, create a temporary sibling directory, construct the writer, and yield it. On exit, close open memory maps; the temporary-directory context removes unfinished work. |
+| `EmbeddingWriter.__init__()` | Hold the preparation, prompts, expected source IDs, per-channel row counts, numeric folder mapping, open memmap handles, and eventual model specification. |
+| `append(batch)` | Check that preparation, channel, instruction, source ordering, and model metadata agree. Validate CPU `float32` vectors and stream rows directly into each channel's preallocated `vectors.npy` memmap. |
+| `_finalize_channel(channel)` | Flush and `fsync` `vectors.npy`, save `ids.npy` (`int64`), and record both SHA-256 checksums and row count in `ChannelInfo`. |
+| `finish()` | Require all expected source rows, finalize every non-empty channel, write `metadata.json` (`schema_version = 3`), build the FAISS sidecar under `indexes/` (when L2-normalized), rename the staging directory to the destination, and return collection metadata. |
 
 The temporary workspace is not a second permanent copy. It prevents an incomplete collection from appearing at the final location as though indexing had succeeded.
 
 The storage objects are:
 
 - **`ModelSpec`**: model identity, vector dimensions, and normalization.
-- **`ChunkInfo`**: channel, relative filename, row count, and SHA-256 checksum for one vector file.
-- **`EmbeddingCollection`**: model specification plus collection/preparation/configuration IDs, full prompts, `float32` dtype, chunk size, and all chunk descriptions.
-- **`_Buffer`**: temporary CPU ID tensor, vector matrix, and count of used rows for one channel. It is not a disk format.
+- **`ChannelInfo`**: channel name, relative `vectors.npy` and `ids.npy` paths, row count, and SHA-256 checksums for both files.
+- **`EmbeddingCollection`**: `schema_version = 3`, model specification plus collection/preparation/configuration IDs, full prompts, `float32` dtype, and per-channel descriptions.
+- **`VectorIndexManifest` / `ChannelIndexInfo`**: FAISS sidecar metadata binding `indexes/*.faiss` files to `collection_id`, FAISS version, tier (`hnsw_flat`, `hnsw_sq8`, or `ivf_rabitq`), and SHA-256 checksums.
 
-At the default 4096 rows per chunk, our small example has one partial chunk per channel:
+For our small example (95 frames, 6 cues), every channel fits under the exact-scan threshold (`<= 4,096` rows), so no `.faiss` files are needed—larger channels automatically receive tiered FAISS sidecar files under `indexes/`:
 
 ```text
 prepared/
@@ -572,28 +573,28 @@ prepared/
     ...
     frame_000000094.png
   embeddings/example-configuration/       # Caller chooses this destination name
-    metadata.json
+    metadata.json                         # EmbeddingCollection (schema_version = 3)
     visual/
-      000/000000.pt                       # ocr: 95 rows
-      001/000000.pt                       # objects: 95 rows
-      002/000000.pt                       # attributes: 95 rows
-      003/000000.pt                       # relationships: 95 rows
-      004/000000.pt                       # scene_actions: 95 rows
-    subtitles/000000.pt                   # 6 rows
+      000/ids.npy                         # ocr: int64 (95,)
+      000/vectors.npy                     # ocr: float32 (95, 2048)
+      001/ids.npy                         # objects: int64 (95,)
+      001/vectors.npy                     # objects: float32 (95, 2048)
+      002/ids.npy                         # attributes
+      002/vectors.npy
+      003/ids.npy                         # relationships
+      003/vectors.npy
+      004/ids.npy                         # scene_actions
+      004/vectors.npy
+    subtitles/
+      ids.npy                             # int64 (6,)
+      vectors.npy                         # float32 (6, 2048)
+    indexes/                              # Rebuildable FAISS sidecar (for channels > 4,096 rows)
+      manifest.json
+      visual/000.faiss
+      ...
 ```
 
-The numeric visual folders map back to channel names through metadata. Arbitrary channel names are not used directly as filesystem paths.
-
-Inside an image chunk:
-
-```python
-{
-    "frame_ids": tensor([0, 1, ..., 94], dtype=torch.int64),
-    "vectors": tensor_of_shape_95_by_2048_float32,
-}
-```
-
-Inside a subtitle chunk, the key is `cue_ids` instead of `frame_ids`. Row 1's source ID need not equal 1 in every real collection; **the ID tensor gives the actual mapping**.
+The numeric visual folders map back to channel names through metadata. Arbitrary channel names are not used directly as filesystem paths. Row `i` in `vectors.npy` always corresponds to source ID `ids.npy[i]`.
 
 ### Four different batch sizes that must not be confused
 
@@ -602,9 +603,9 @@ Inside a subtitle chunk, the key is `cue_ids` instead of `frame_ids`. Row 1's so
 | `decode_batch_size` | 4 in `prepare_video()` | Frames requested together from the decoder. |
 | `request_batch_size` | 16 in `embed_prepared()` | Input items sent together in one embedding HTTP request. |
 | Server `batch_size` | 4 in `servers.toml` | Items processed together on the GPU inside that request. |
-| `chunk_rows` | 4096 in the writer | Vector rows buffered for a storage file. |
+| `chunk_rows` | 4096 in `iter_chunks()` | Streaming slice size when callers iterate CPU tensor chunks. |
 
-A larger `.pt` chunk does not make the GPU infer 4096 images at once. These settings control different stages.
+A larger `chunk_rows` value does not make the GPU infer 4096 images at once. These settings control different stages.
 
 ## 7. Reopening the saved material
 
@@ -616,31 +617,25 @@ flowchart LR
     L --> E["PreparedEvidence"]
     MD["Embedding metadata.json"] --> O["open_embeddings"]
     E --> O
-    O --> Store["EmbeddingStore<br/>Metadata + expected IDs + chunk descriptions + bounded cache"]
-    Store --> Iter["iter_chunks when search needs vectors"]
-    PT["Selected channel .pt files"] --> Iter
-    Iter --> Chunk["StoredChunk: channel, ID tensor, vector matrix"]
+    O --> Store["EmbeddingStore<br/>Metadata + mmap .npy vectors + lazy VectorIndexStore"]
+    Store --> Search["Two-stage search: FAISS shortlist + exact mmap rerank"]
+    NPY["Per-channel vectors.npy & ids.npy"] --> Store
+    FAISS["Optional indexes/*.faiss sidecars"] --> Store
 ```
 
 [load_prepared()][prepared.load_prepared] reads the manifest, restores image paths relative to the prepared directory, validates the result, and returns a `PreparedEvidence` object.
 
 [validate_prepared()][prepared.validate_prepared] checks the source identities, sample records, fixed clip structure, references, and image properties. With `verify_images=True`, it also requests deeper image verification. The original source video and supplied SRT must still be available and match the recorded file identity. Preparation has not copied those original files into a self-contained archive.
 
-[open_embeddings()][store.open_embeddings] constructs an [EmbeddingStore][store.EmbeddingStore]. Its constructor checks metadata, configuration identity, channel coverage, expected row counts, and expected chunk paths. It does **not** immediately load every vector matrix.
+[open_embeddings()][store.open_embeddings] constructs an [EmbeddingStore][store.EmbeddingStore]. Its constructor checks metadata, configuration identity, channel coverage, expected paths, `ids.npy` alignment, and memory-mapped `.npy` shapes/dtypes without copying vector matrices into RAM. Pass `verify=True` (or call `store.verify_checksums()`) to verify full SHA-256 digests and vector invariants on demand.
 
-The store's `_entries` holds `(ChunkInfo, starting_source_offset)` pairs. It tells the reader which source IDs should appear in each chunk. It is not a list of loaded vectors.
+`VectorIndexStore` lazily loads a channel's `.faiss` file on first search (after verifying its SHA-256 checksum). If `indexes/` is missing, mismatched, or unreadable, search transparently falls back to an exact scan over the memory-mapped `.npy` arrays, and `rebuild_vector_indexes()` can regenerate the sidecar without re-embedding. `iter_chunks()` remains available for callers that want streamed CPU PyTorch chunks, and `clear_cache()` releases lazily loaded FAISS indexes from memory.
 
-When [iter_chunks()][store.EmbeddingStore.iter_chunks] is consumed:
-
-1. Skip unselected channels.
-2. Reuse a cached chunk if available.
-3. Otherwise `_read()` checks its path and checksum, loads CPU tensors using `weights_only=True`, and verifies the IDs, dimensions, finite values, compact storage, and normalization.
-4. Add it to the bounded cache when it fits, evicting least-recently-used chunks as needed.
-5. Yield `StoredChunk(channel, ids, vectors)` to the caller.
-
-`clear_cache()` discards cached tensor references. The default cache budget is 256 MiB. Setting it to zero disables retained chunk caching; search can still stream chunks.
-
-For long videos, chunking avoids requiring all vector matrices in RAM at once. Search still performs a scan of selected vectors and retains source scores; it is not an approximate-nearest-neighbor database or a promise of constant-time search.
+Per-channel FAISS tiers are chosen automatically from channel row count `N`:
+- `N <= 4,096`: exact mmap scan (no FAISS file).
+- `4,096 < N <= 50,000`: `IndexHNSWFlat` (`HNSW32,Flat`).
+- `50,000 < N <= 250,000`: `IndexHNSWSQ` (`HNSW32,SQ8`).
+- `N > 250,000`: rotated `IndexIVFRaBitQ` (`RR{D},IVF{nlist},RaBitQ4`).
 
 ## 8. Entering the investigator
 
@@ -820,7 +815,7 @@ flowchart TD
 | 1 | `_select_channels()` | Optional requested names and saved prompts → selected channel names. `None` means all available channels; unknown names fail. |
 | 2 | `_resolve_instruction()` | Request, saved prompts, general instruction → exact query instruction. A custom instruction overrides style; otherwise general/subtitles/visual style selects an instruction. |
 | 3 | `_embed_query()` | Query text, instruction, client, saved metadata → one `EmbeddingResult`. It checks model compatibility, dimensions, and normalization against the saved collection. |
-| 4 | `_score_chunks()` | Store, query tensor, selected channels → `dict[channel][source_id] = score`. It streams CPU chunks and performs matrix-vector multiplication. |
+| 4 | `_score_channels()` | Store, evidence, query array, selected channels, `top_k` → `dict[channel][source_id] = score`. Uses two-stage retrieval for indexed channels (FAISS shortlist with clip-flood expansion → exact `float32` rerank via mmap `.npy`) and exact mmap scan for small/unindexed channels. |
 | 5 | `_rank_clips()` | Prepared clips, source scores, `top_k` → ranked `ClipCandidate` objects. |
 | 6 | `_clip_score()` | One clip and source scores → its highest matching score, or `None` if nothing matched. |
 | 7 | [_clip_matches()][search._clip_matches] | One selected clip, scores, frame/cue catalogs → sorted `SourceMatch` records with original times and channels. |
@@ -1612,11 +1607,16 @@ memory/filter-example/
     manifest.json                   # Video/frame/cue/clip catalogs and preparation settings
     frames/*.png                    # Saved original sampled images
     embeddings/example-configuration/
-      metadata.json                 # Collection identity, model specification, prompts, chunks
-      visual/000/*.pt                # IDs and vectors for configured visual channel 0
-      visual/001/*.pt
+      metadata.json                 # Collection identity, model specification, prompts, channel checksums
+      visual/000/ids.npy            # Source frame IDs (int64) for configured visual channel 0
+      visual/000/vectors.npy        # Contiguous float32 vectors (mmap-backed)
+      visual/001/ids.npy
+      visual/001/vectors.npy
       ...
-      subtitles/*.pt                # Cue IDs and cue vectors, when cues exist
+      subtitles/ids.npy             # Referenced cue IDs, when cues exist
+      subtitles/vectors.npy         # Cue vectors, when cues exist
+      indexes/manifest.json         # Rebuildable FAISS sidecar manifest (channels > 4,096 rows)
+      indexes/visual/000.faiss      # Tiered FAISS sidecar per large channel
     overview/
       CACHE_HASH.json               # VideoOutline; directory chosen by caller
   runs/question-001/
@@ -1762,7 +1762,7 @@ The source links below target the inspected definitions. Line numbers are naviga
 | Writer | [embedding_writer()][store.embedding_writer], [EmbeddingWriter][store.EmbeddingWriter]. Construct staging workspace and buffers; `append`, `_flush`, `finish` consume and publish data. |
 | Store | [open_embeddings()][store.open_embeddings], [EmbeddingStore][store.EmbeddingStore]. Validate metadata; `iter_chunks`/`_read` load selected chunks; `clear_cache` releases cache. |
 | Storage helpers | [_source_ids()][store._source_ids], [_folders()][store._folders], [_configuration_id()][store._configuration_id], [_check_vectors()][store._check_vectors], [_integer()][store._integer]. Define expected coverage, safe filenames, configuration hash, tensor requirements, and integer settings. |
-| Retrieval | [search_index()][search.search_index], [_select_channels()][search._select_channels], [_resolve_instruction()][search._resolve_instruction], [_embed_query()][search._embed_query], [_score_chunks()][search._score_chunks], [_rank_clips()][search._rank_clips], [_clip_score()][search._clip_score], [_clip_matches()][search._clip_matches]. Follow these for one complete query search. |
+| Retrieval | [search_index()][search.search_index], [_select_channels()][search._select_channels], [_resolve_instruction()][search._resolve_instruction], [_embed_query()][search._embed_query], [_score_channels()][search._score_channels], [_rank_clips()][search._rank_clips], [_clip_score()][search._clip_score], [_clip_matches()][search._clip_matches]. Follow these for one complete query search. |
 
 ### Model boundary definitions
 
@@ -1821,7 +1821,7 @@ Keep deterministic storage/budget/provenance checks separate from model-quality 
 | Another model provider | `VLMClient` / `EmbeddingClient`, profiles, compatible adapters, caller-supplied token counter. | Payload capabilities, image handling, schema behavior, token accounting, and embedding-space compatibility. |
 | Different notebook/context selection | `build_decision_request()` and its note/candidate selectors; evidence IDs still resolve through `EvidenceReader`. | Page fit checks, source-delivery tracking, original-question preservation, and review eligibility. No extra decision model exists today. |
 | New visual perspective | `EmbeddingPrompts` → embedding iterator/writer → stored prompts → style resolution. | New collection coverage and query instructions; do not add another hardcoded channel list. |
-| Faster indexing or search | Sampling settings, request/GPU batch settings, writer/store chunks, `_score_chunks()`. | Measure each stage and preserve cue/frame identity, vector order, original evidence, and search results. |
+| Faster indexing or search | Sampling settings, request/GPU batch settings, `IndexBuildConfig` tiers/parameters, `_score_channels()`. | Measure each stage and preserve cue/frame identity, vector order, original evidence, and search results. |
 | Stronger review/resume | `review_answer()`, `_finish()`, notebook events, and coordinator-local state. | The limits in section 20: uncited contradictions, question-part coverage, unread work, and state not currently persisted for automatic continuation. |
 
 These are integration points and deferred work, not additional implemented modules. When changing the code, update the affected flow, contracts, configuration, and status in this same document so the next reader sees the current system rather than an old implementation plan.
@@ -1908,7 +1908,7 @@ These are integration points and deferred work, not additional implemented modul
 [search._embed_query]: /home/znyd/zent/video-mammoth/packages/core/src/video_mammoth_core/retrieval/search.py:109
 [search._rank_clips]: /home/znyd/zent/video-mammoth/packages/core/src/video_mammoth_core/retrieval/search.py:161
 [search._resolve_instruction]: /home/znyd/zent/video-mammoth/packages/core/src/video_mammoth_core/retrieval/search.py:85
-[search._score_chunks]: /home/znyd/zent/video-mammoth/packages/core/src/video_mammoth_core/retrieval/search.py:145
+[search._score_channels]: /home/znyd/bravik/video-mammoth/packages/core/src/video_mammoth_core/retrieval/search.py:143
 [search._select_channels]: /home/znyd/zent/video-mammoth/packages/core/src/video_mammoth_core/retrieval/search.py:69
 [search.search_index]: /home/znyd/zent/video-mammoth/packages/core/src/video_mammoth_core/retrieval/search.py:29
 [segments.create_segments]: /home/znyd/zent/video-mammoth/packages/core/src/video_mammoth_core/indexing/segments.py:8
