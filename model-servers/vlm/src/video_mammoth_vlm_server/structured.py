@@ -54,17 +54,51 @@ class JSONDecoder:
         if schema.get("type") != "object":
             raise ValueError("Structured responses require an object-root schema.")
         # The library can raise generic exceptions for unsupported schema features.
+        enforcer_schema = _merge_ref_siblings(schema)
         try:
-            parser = JsonSchemaParser(schema)
+            parser = JsonSchemaParser(enforcer_schema)
         except Exception as cause:
             raise ValueError("Unsupported JSON Schema for local decoding.") from cause
 
         enforcer = TokenEnforcer(self.data, parser)
         parser.config.max_consecutive_whitespaces = 2
+        parser.config.force_json_field_order = True
         validator = Draft202012Validator(schema, registry=Registry())
         return _JSONConstraint(
             enforcer, validator, self.eos_token_ids, prompt_length, end_thinking_id
         )
+
+
+def _merge_ref_siblings(schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Merge local $ref targets with sibling constraints like maxLength for lm-format-enforcer."""
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict):
+        return schema
+
+    def resolve(node: JsonValue) -> JsonValue:
+        if isinstance(node, list):
+            return [resolve(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        ref = node.get("$ref")
+        if (
+            isinstance(ref, str)
+            and ref.startswith("#/$defs/")
+            and len(node) > 1
+            and ref[8:] in defs
+            and isinstance(defs[ref[8:]], dict)
+        ):
+            target = resolve(defs[ref[8:]])
+            if isinstance(target, dict):
+                merged = dict(target)
+                for key, value in node.items():
+                    if key != "$ref":
+                        merged[key] = resolve(value)
+                return merged
+        return {key: resolve(value) for key, value in node.items()}
+
+    resolved = resolve(schema)
+    return resolved if isinstance(resolved, dict) else schema
 
 
 class _JSONConstraint(LogitsProcessor):
