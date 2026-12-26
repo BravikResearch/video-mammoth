@@ -220,6 +220,15 @@ class EmbeddingBatch(Contract):
         return self
 
 
+def _validate_channel_list(channels: tuple[str, ...] | None) -> None:
+    if channels is None:
+        return
+    if any(not name.strip() for name in channels):
+        raise ValueError("Channel names must not be blank.")
+    if len(set(channels)) != len(channels):
+        raise ValueError("Select each channel only once.")
+
+
 class SearchRequest(Contract):
     query: str = Field(min_length=1, pattern=r"\S")
     style: str = Field(default="general", min_length=1, pattern=r"\S")
@@ -229,13 +238,7 @@ class SearchRequest(Contract):
 
     @model_validator(mode="after")
     def validate_channels(self) -> Self:
-        if self.channels is not None:
-            if any(not name.strip() for name in self.channels):
-                raise ValueError("Channel names must not be blank.")
-
-            if len(set(self.channels)) != len(self.channels):
-                raise ValueError("Select each channel only once.")
-
+        _validate_channel_list(self.channels)
         return self
 
 
@@ -391,22 +394,37 @@ class PagedAction(Contract):
     )
 
 
-class SearchAction(SearchRequest):
+class SearchAction(Contract):
     tool: Literal["search"]
     query: ActionText = Field(description="The question or keywords to search.")
     style: ActionText = Field(
         default="general",
         description="General, subtitles, or a configured visual channel's name.",
     )
+    channels: tuple[str, ...] | None = Field(default=None, min_length=1)
+    top_k: int = Field(default=5, gt=0)
     instruction: ActionText | None = Field(
         default=None,
         description="Optional embedding instruction overriding the selected style.",
     )
 
+    @model_validator(mode="after")
+    def validate_channels(self) -> Self:
+        _validate_channel_list(self.channels)
+        return self
+
 
 class OpenClipAction(PagedAction):
     tool: Literal["open_clip"]
     clip_id: int = Field(ge=0)
+    start_seconds: float | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Optional timestamp in seconds to start reading from within the clip. "
+            "Null starts at the beginning of the clip."
+        ),
+    )
 
 
 class OpenNeighborAction(PagedAction):

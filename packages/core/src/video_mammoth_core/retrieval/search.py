@@ -49,8 +49,13 @@ async def search_index(
     if metadata.normalization != "l2":
         raise ValueError("Search currently requires L2-normalized embeddings.")
 
-    channels = _select_channels(request.channels, metadata.prompts)
-    instruction = _resolve_instruction(request, metadata.prompts, general_instruction)
+    channels = _select_channels(request.channels, metadata.prompts, store)
+    instruction = _resolve_instruction(
+        request,
+        metadata.prompts,
+        general_instruction,
+        available_channels=store.channels,
+    )
 
     response = await _embed_query(client, request.query, instruction, metadata)
     query_vector = np.asarray(response.embeddings[0].vector, dtype=np.float32)
@@ -78,15 +83,26 @@ async def search_index(
 def _select_channels(
     requested: tuple[str, ...] | None,
     prompts: EmbeddingPrompts,
+    store: EmbeddingStore,
 ) -> tuple[str, ...]:
-    available = tuple(prompt.name for prompt in prompts.visual) + ("subtitles",)
+    configured = tuple(prompt.name for prompt in prompts.visual) + ("subtitles",)
+    available = tuple(name for name in configured if store.row_count(name) > 0)
+    if not available:
+        raise ValueError("The embedding collection has no searchable channels.")
 
     if requested is None:
         return available
 
-    unknown = set(requested) - set(available)
+    unknown = set(requested) - set(configured)
     if unknown:
         raise ValueError(f"Unknown search channels: {sorted(unknown)}")
+
+    unavailable = [name for name in requested if name not in available]
+    if unavailable:
+        raise ValueError(
+            f"Search channels have no indexed items: {unavailable}. "
+            f"Available channels: {list(available)}"
+        )
 
     return tuple(name for name in available if name in requested)
 
@@ -95,6 +111,8 @@ def _resolve_instruction(
     request: SearchRequest,
     prompts: EmbeddingPrompts,
     general_instruction: str,
+    *,
+    available_channels: tuple[str, ...] = (),
 ) -> str:
     if request.instruction is not None:
         return request.instruction
@@ -106,6 +124,10 @@ def _resolve_instruction(
         return general_instruction
 
     if request.style == "subtitles":
+        if available_channels and "subtitles" not in available_channels:
+            raise ValueError(
+                "Search style 'subtitles' is unavailable because no subtitles are indexed."
+            )
         return prompts.subtitle_query_instruction
 
     for prompt in prompts.visual:
