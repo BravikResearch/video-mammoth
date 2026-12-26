@@ -87,11 +87,93 @@ def _save_png(frame: VideoFrame, image: PILImage.Image) -> VideoFrame:
     return frame
 
 
+def _timeline_origin(video: VideoInfo) -> float:
+    origin = video.container_start_seconds
+    if origin is None:
+        origin = video.video_start_seconds
+    if origin is None:
+        raise ValueError("The video's timeline origin is unknown.")
+    return origin
+
+
+def _stream_bounds(decoder: VideoDecoder) -> tuple[float, float]:
+    begin = decoder.metadata.begin_stream_seconds
+    end = decoder.metadata.end_stream_seconds
+    if (
+        begin is None
+        or end is None
+        or not math.isfinite(begin)
+        or not math.isfinite(end)
+        or end <= begin
+    ):
+        raise ValueError("The decoder did not report valid video bounds.")
+    return begin, end
+
+
+def _validate_fps(fps: float) -> float:
+    if (
+        isinstance(fps, bool)
+        or not isinstance(fps, (int, float))
+        or not math.isfinite(fps)
+        or fps <= 0
+    ):
+        raise ValueError("fps must be positive and finite.")
+    return float(fps)
+
+
+def _midpoint_times(
+    video: VideoInfo,
+    *,
+    fps: float,
+    origin: float,
+    begin: float,
+    end: float,
+) -> tuple[float, ...]:
+    start = max(0.0, begin - origin)
+    stop = min(video.duration_seconds, end - origin)
+    if stop <= start:
+        raise ValueError("The video has no playable frames inside its duration.")
+
+    step = 1.0 / fps
+    count = math.ceil((stop - start) * fps)
+    times = tuple(
+        t
+        for k in range(count)
+        if 0.0 <= (t := start + (k + 0.5) * step) < video.duration_seconds
+        and begin <= origin + t < end
+    )
+    return times or ((start + stop) / 2.0,)
+
+
+def sample_times_for_fps(video: VideoInfo, fps: float = 1.0) -> tuple[float, ...]:
+    """Build ascending midpoint timestamps at `fps` strictly inside the playable stream."""
+    rate = _validate_fps(fps)
+
+    video_path = video.path.expanduser().resolve(strict=True)
+    if not video_path.is_file():
+        raise ValueError("The video path must point to a regular file.")
+
+    origin = _timeline_origin(video)
+    decoder = VideoDecoder(
+        video_path,
+        stream_index=video.stream_index,
+        device="cpu",
+        seek_mode="exact",
+    )
+    try:
+        begin, end = _stream_bounds(decoder)
+    finally:
+        del decoder
+
+    return _midpoint_times(video, fps=rate, origin=origin, begin=begin, end=end)
+
+
 def sample_frames(
     video: VideoInfo,
-    seconds: Sequence[float],
+    seconds: Sequence[float] | None,
     output_directory: str | Path,
     *,
+    fps: float | None = None,
     decode_batch_size: int = 8,
     save_workers: int = 4,
     max_pending_frames: int = 16,
@@ -104,21 +186,26 @@ def sample_frames(
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{name} must be a positive integer.")
 
-    times = _sampling_times(seconds, video)
+    if seconds is not None and fps is not None:
+        raise ValueError("Provide either seconds or fps, not both.")
+    if seconds is not None:
+        explicit_times: list[float] | None = _sampling_times(seconds, video)
+        rate: float | None = None
+    elif fps is not None:
+        explicit_times = None
+        rate = _validate_fps(fps)
+    else:
+        raise ValueError("Provide either seconds or fps.")
 
     video_path = video.path.expanduser().resolve(strict=True)
     if not video_path.is_file():
         raise ValueError("The video path must point to a regular file.")
 
-    origin = video.container_start_seconds
-    if origin is None:
-        origin = video.video_start_seconds
-    if origin is None:
-        raise ValueError("The video's timeline origin is unknown.")
+    origin = _timeline_origin(video)
 
-    source_times = [origin + value for value in times]
-    if not all(math.isfinite(value) for value in source_times):
-        raise ValueError("Source timestamps must be finite.")
+    directory = Path(output_directory).expanduser().resolve()
+    if directory.exists() or directory.is_symlink():
+        raise FileExistsError(f"Output directory already exists: {directory}")
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable in this Python environment.")
@@ -133,17 +220,24 @@ def sample_frames(
         )
 
     try:
-        begin = decoder.metadata.begin_stream_seconds
-        end = decoder.metadata.end_stream_seconds
+        begin, end = _stream_bounds(decoder)
 
-        if (
-            begin is None
-            or end is None
-            or not math.isfinite(begin)
-            or not math.isfinite(end)
-            or end <= begin
-        ):
-            raise ValueError("The decoder did not report valid video bounds.")
+        if explicit_times is not None:
+            times = explicit_times
+        else:
+            times = list(
+                _midpoint_times(
+                    video,
+                    fps=rate if rate is not None else 1.0,
+                    origin=origin,
+                    begin=begin,
+                    end=end,
+                )
+            )
+
+        source_times = [origin + value for value in times]
+        if not all(math.isfinite(value) for value in source_times):
+            raise ValueError("Source timestamps must be finite.")
 
         if any(not begin <= value < end for value in source_times):
             raise ValueError(
@@ -152,7 +246,6 @@ def sample_frames(
                 f"{end - origin:g}) seconds."
             )
 
-        directory = Path(output_directory).expanduser().resolve()
         directory.mkdir(parents=True, exist_ok=False)
 
         pending: deque[Future[VideoFrame]] = deque()

@@ -16,14 +16,18 @@ from .segments import create_segments
 
 def prepare_video(
     video: VideoInfo,
-    seconds: Sequence[float],
+    seconds: Sequence[float] | None,
     output_directory: str | Path,
     *,
+    fps: float | None = None,
     subtitle_path: str | Path | None = None,
-    decode_batch_size: int = 4,
+    decode_batch_size: int = 8,
     save_workers: int = 4,
     max_pending_frames: int = 16,
 ) -> PreparedEvidence:
+    if (seconds is None) == (fps is None):
+        raise ValueError("Provide either seconds or fps, not both.")
+
     video_source = identify_source(video.path)
     video = video.model_copy(update={"path": video_source.path})
 
@@ -37,24 +41,28 @@ def prepare_video(
         cues,
         video.duration_seconds,
     )
-    times = tuple(seconds)
+    requested = tuple(seconds) if seconds is not None else None
 
     directory = Path(output_directory).expanduser().resolve()
-    directory.mkdir(parents=True, exist_ok=False)
+    if directory.exists() or directory.is_symlink():
+        raise FileExistsError(f"Output directory already exists: {directory}")
 
-    # The sampler creates frames/ itself.
-    # Each yielded record points to a finished image.
+    # Defer directory creation until sample_frames has validated inputs and opened
+    # the decoder so failed runs do not leave an empty preparation folder behind.
     with closing(
         sample_frames(
             video,
-            times,
+            requested,
             directory / "frames",
+            fps=fps,
             decode_batch_size=decode_batch_size,
             save_workers=save_workers,
             max_pending_frames=max_pending_frames,
         )
     ) as sampled:
         frames = tuple(sampled)
+
+    times = tuple(frame.requested_seconds for frame in frames)
 
     frame_ids: list[list[int]] = [[] for _ in segments]
 

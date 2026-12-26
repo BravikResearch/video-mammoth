@@ -1,4 +1,5 @@
 import os
+import stat
 from itertools import pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -59,6 +60,8 @@ def validate_prepared(
     )
     frame_ids: list[list[int]] = [[] for _ in segments]
 
+    frames_dir = directory / "frames"
+
     for index, frame in enumerate(evidence.frames):
         if (
             frame.frame_id != index
@@ -68,23 +71,30 @@ def validate_prepared(
         ):
             raise ValueError(f"Frame {index} does not match its sampling request.")
 
-        expected = directory / "frames" / f"frame_{index:09d}.png"
+        expected = frames_dir / f"frame_{index:09d}.png"
 
-        if not frame.image_path.is_absolute() or frame.image_path.resolve() != expected:
+        if not frame.image_path.is_absolute() or (
+            frame.image_path != expected and frame.image_path.resolve() != expected
+        ):
             raise ValueError(f"Unexpected image path for frame {index}.")
 
-        if not expected.is_file() or expected.stat().st_size == 0:
+        try:
+            info = expected.stat()
+        except OSError as cause:
+            raise ValueError(f"Missing or unreadable image: {expected}") from cause
+
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
             raise ValueError(f"Missing or empty image: {expected}")
 
-        with Image.open(expected) as image:
-            if (
-                image.format != "PNG"
-                or image.mode != "RGB"
-                or image.size != (frame.width, frame.height)
-            ):
-                raise ValueError(f"Image metadata does not match frame {index}.")
+        if verify_images:
+            with Image.open(expected) as image:
+                if (
+                    image.format != "PNG"
+                    or image.mode != "RGB"
+                    or image.size != (frame.width, frame.height)
+                ):
+                    raise ValueError(f"Image metadata does not match frame {index}.")
 
-            if verify_images:
                 image.verify()
 
         clip_id = int(frame.requested_seconds // MAX_CLIP_SECONDS)
