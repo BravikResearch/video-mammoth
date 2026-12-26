@@ -12,7 +12,7 @@ The modular implementation now lives at the repository root. The legacy applicat
 4. Save `float32` vectors as memory-mapped `.npy` files with rebuildable per-channel FAISS HNSW/quantized sidecar indexes, then search them with one query embedding per search using two-stage retrieval (fast ANN shortlist + exact `float32` reranking).
 5. Investigate a question: build an outline, plan searches, inspect original evidence, keep notes, search again, and review a proposed answer against its cited sources.
 
-Preparation, indexing, retrieval, model servers, and the investigation coordinator are implemented. Component checks and offline investigation checks have passed. A complete live investigation through the actual models remains to be verified. Indexing performance tuning is deferred.
+Preparation, indexing, retrieval, model servers, and the investigation coordinator are implemented. Live end-to-end investigations (preparation → memory-mapped/FAISS indexing → search → evidence inspection → review → completed outcome) have been verified across multiple local VLMs (`LiquidAI/LFM3-VL-2B`, `Qwen/Qwen3.5-2B`), and `llama.cpp` (`llama-server`) is supported interchangeably for quantized GGUF VLMs such as `Qwen3.5-4B`. Indexing performance tuning is deferred.
 
 ## Project layout
 
@@ -52,25 +52,41 @@ Model weights are loaded by the separate server processes. Opening a model clien
 
 ## Start the local model servers
 
-Run each command in its own terminal at the repository root.
+Run each required server in its own terminal at the repository root.
 
-Embedding server:
+Embedding server (always used for both indexing and investigation):
 
 ```bash
 uv run --package video-mammoth-embedding-server uvicorn video_mammoth_embedding_server.app:create_app --factory --host 127.0.0.1 --port 8001
 ```
 
-VLM server:
+VLM server on port `8002` — choose **either** `llama-server` (`llama.cpp`) **or** the built-in Hugging Face VLM server (they are interchangeable; run only one on port `8002` and select the matching profile in `config/models.toml`):
 
-```bash
-uv run --package video-mammoth-vlm-server uvicorn video_mammoth_vlm_server.app:create_app --factory --host 127.0.0.1 --port 8002
-```
+- **Option A — `llama-server` (`llama.cpp`, GGUF + `mmproj`, recommended for 4B+ quantized VLMs such as `Qwen3.5-4B-UD-Q4_K_XL`):**
 
-The current configuration selects `Qwen/Qwen3-VL-Embedding-2B` and `Qwen/Qwen3.5-2B`. Each server loads its model at startup and reuses it across requests. `/health` reports the model and loaded settings.
+  ```bash
+  llama-server \
+    -m ~/.local/share/models/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf \
+    --mmproj ~/.local/share/models/Qwen3.5-4B-GGUF/mmproj-F16.gguf \
+    --alias Qwen3.5-4B-UD-Q4_K_XL \
+    --host 127.0.0.1 --port 8002 \
+    -c 16384 -np 1 -ngl 99 -fa on \
+    --image-min-tokens 256 --image-max-tokens 1024 \
+    --jinja --reasoning on --reasoning-format deepseek --reasoning-budget 640 \
+    --temp 0.6 --top-p 0.95 --top-k 20 --presence-penalty 1.5
+  ```
+
+- **Option B — Built-in Hugging Face VLM server (`video-mammoth-vlm-server`, configured in `config/servers.toml` for `Qwen/Qwen3.5-2B` or `LiquidAI/LFM3-VL-2B`):**
+
+  ```bash
+  uv run --package video-mammoth-vlm-server uvicorn video_mammoth_vlm_server.app:create_app --factory --host 127.0.0.1 --port 8002
+  ```
+
+Each server loads its model once at startup and reuses it across requests. `/health` on the Hugging Face servers reports the model and loaded settings; `llama-server` exposes `/health`, `/props`, `/v1/models`, and `/tokenize`.
 
 Only the embedding server is needed for indexing. Investigation uses both servers. Restart a server after changing its settings.
 
-The server configuration defaults to `config/servers.toml`. Set `VIDEO_MAMMOTH_SERVER_CONFIG` to use another file. Local client profiles require no API keys; external profiles can name an environment variable through `api_key_env`.
+The Hugging Face server configuration defaults to `config/servers.toml`. Set `VIDEO_MAMMOTH_SERVER_CONFIG` to use another file. Local client profiles in `config/models.toml` require no API keys; external profiles can name an environment variable through `api_key_env`.
 
 ## Core entry points
 

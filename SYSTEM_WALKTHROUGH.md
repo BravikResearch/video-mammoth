@@ -1,6 +1,6 @@
 # Video Mammoth: architecture and system walkthrough
 
-This is the standalone architecture reference for the code at the repository root, as inspected on **29 October 2026**. It brings the system design, execution flow, configuration, persistence rules, verification status, and remaining work into one document. The legacy application and the separate implementation guide have been removed.
+This is the standalone architecture reference for the code at the repository root, updated on **26 December 2026**. It brings the system design, execution flow, configuration, persistence rules, verification status, and remaining work into one document. The legacy application and the separate implementation guide have been removed.
 
 The goal is to understand **what calls what, which objects move between those calls, and what each call produces**. You can then open an individual function and study its internals without losing your place in the whole system.
 
@@ -350,11 +350,11 @@ flowchart TD
 | In order | Function | What it takes → what it produces |
 | --- | --- | --- |
 | 1 | [probe_video()][video.probe_video] | Video path → `VideoInfo`: resolved path, selected stream, duration, dimensions, codec, frame rate when available, and timestamp origins. It inspects metadata; it does not sample images. |
-| 2 | [prepare_video()][prepare.prepare_video] | `VideoInfo`, sample times, output directory, SRT, decode/save settings → fully prepared evidence. This function connects the following operations. |
+| 2 | [prepare_video()][prepare.prepare_video] | `VideoInfo`, explicit sample times or `fps`, output directory, SRT, decode/save settings → fully prepared evidence. This function connects the following operations. |
 | 3 | [identify_source()][prepared.identify_source] | A source path → `SourceFile(path, size_bytes, modified_ns)`. Later loading checks whether the source file still matches. This is a size/mtime identity check, not a content hash. |
 | 4 | [read_srt()][subtitles.read_srt] | SRT path → ordered tuple of complete `SubtitleCue` objects. If no SRT was supplied, preparation uses an empty tuple instead. |
 | 5 | [create_segments()][segments.create_segments] | Cues and video duration → `Segment` records, each at most 30s, with every overlapping cue ID. |
-| 6 | [sample_frames()][video.sample_frames] | Video metadata, requested times, destination, batch/save settings → yields `VideoFrame` records after their corresponding PNG files have been saved. |
+| 6 | [sample_frames()][video.sample_frames] | Video metadata, requested times or `fps`, destination, batch/save settings → opens one exact CUDA decoder, computes midpoint timestamps when `fps` is given, and yields `VideoFrame` records after their corresponding PNG files have been saved. |
 | 7 | The assignment inside `prepare_video()` | Segments and sampled frames → `PreparedClip` records with both `frame_ids` and `cue_ids`. |
 | 8 | [save_prepared()][prepared.save_prepared] | Prepared object and directory → validated `manifest.json`; returns the manifest path. `prepare_video()` then returns the prepared object. |
 
@@ -600,7 +600,7 @@ The numeric visual folders map back to channel names through metadata. Arbitrary
 
 | Setting | Current default/location | What it controls |
 | --- | --- | --- |
-| `decode_batch_size` | 4 in `prepare_video()` | Frames requested together from the decoder. |
+| `decode_batch_size` | 8 in `prepare_video()` / `sample_frames()` | Frames requested together from the decoder. |
 | `request_batch_size` | 16 in `embed_prepared()` | Input items sent together in one embedding HTTP request. |
 | Server `batch_size` | 4 in `servers.toml` | Items processed together on the GPU inside that request. |
 | `chunk_rows` | 4096 in `iter_chunks()` | Streaming slice size when callers iterate CPU tensor chunks. |
@@ -625,7 +625,7 @@ flowchart LR
 
 [load_prepared()][prepared.load_prepared] reads the manifest, restores image paths relative to the prepared directory, validates the result, and returns a `PreparedEvidence` object.
 
-[validate_prepared()][prepared.validate_prepared] checks the source identities, sample records, fixed clip structure, references, and image properties. With `verify_images=True`, it also requests deeper image verification. The original source video and supplied SRT must still be available and match the recorded file identity. Preparation has not copied those original files into a self-contained archive.
+[validate_prepared()][prepared.validate_prepared] checks the source identities, sample records, fixed clip structure, references, and non-empty frame file existence via `stat`. With `verify_images=True`, it also opens each PNG via PIL to verify format, RGB mode, dimensions, and full decode integrity. The original source video and supplied SRT must still be available and match the recorded file identity. Preparation has not copied those original files into a self-contained archive.
 
 [open_embeddings()][store.open_embeddings] constructs an [EmbeddingStore][store.EmbeddingStore]. Its constructor checks metadata, configuration identity, channel coverage, expected paths, `ids.npy` alignment, and memory-mapped `.npy` shapes/dtypes without copying vector matrices into RAM. Pass `verify=True` (or call `store.verify_checksums()`) to verify full SHA-256 digests and vector invariants on demand.
 
@@ -687,7 +687,8 @@ The coordinator also keeps some short-lived Python variables:
 | `latest_search` | The most recent successful follow-up `SearchResult`, kept even after later note/evidence actions. |
 | `reader` | The object resolving source IDs and building original-evidence pages. |
 | `last_review` | The latest answer proposal/review information, useful if a limit ends the run. |
-| `seen`, `no_progress` | Content keys and a counter used to detect repeated actions without new material. |
+| `seen`, `no_progress` | Content keys and a counter used to detect repeated actions without new material; non-progress steps attach an explicit notice to `latest_result`. |
+| `recent_actions` | Rolling summary of up to 6 recent actions (seeded from `events.jsonl` on resume) included in the decision brief to prevent repetition. |
 | `pending_action`, `shown`, `reviewed_views` | Bookkeeping for an action in progress and evidence delivery, including interrupted review work. |
 
 These variables are not all fields of `NotebookState`. That distinction matters for recovery later.
@@ -724,14 +725,16 @@ flowchart TD
 | `_build_overview()` | Sections and generator → one overview string | Repeatedly group and summarize existing summaries until one remains. |
 | `_write_outline()` | Cache path and outline → saved JSON | Write a complete temporary file, then replace the cache path. |
 
-Inside `OutlineGenerator`, `fits(text)` checks the text-character allowance and complete input-token count. `summarize(text)` checks its call allowance, sends the request, requires completed nonblank output, checks reported usage, and keeps model identity consistent.
+Inside `OutlineGenerator`, `fits(text)` checks the text-character allowance and complete input-token count. `summarize(text)` checks its call allowance, retries truncated/retryable responses within `max_attempts` with concise feedback, requires completed nonblank output, checks reported usage, and keeps model identity consistent.
 
 The supporting functions explain how a large SRT is handled:
 
 - `_cue_batches()` yields groups that fit. If one cue's text is too long for an outline request, it presents that cue in character slices.
-- `_Piece(cue, start, end)` describes such a temporary display slice. `_render()` includes the original cue ID, original timestamps, character offsets, and exact slice text.
-- `_request()` wraps outline text with `OUTLINE_PROMPT` in a `GenerationRequest`.
+- `_Piece(cue, start, end)` describes such a temporary display slice. `_render()` formats compact lines (`[start-end] "text"`, with character offsets when sliced) so `OUTLINE_PROMPT` can group consecutive cues into 4–8 chronological topic bullets without wasting input tokens.
+- `_request()` and `_attempt_request()` wrap outline text (plus optional retry feedback) with `OUTLINE_PROMPT` in a `GenerationRequest`.
 - `_text_batches()` groups generated summaries for the next reduction level.
+
+In `investigate()`, `get_outline()` runs directly: when no subtitles exist, it returns `VideoOutline(basis="unavailable", ...)` and the investigation continues using visual evidence; when subtitles *do* exist and summarization still fails after bounded retries, `investigate()` stops and saves an `incomplete` outcome rather than continuing without the subtitle overview.
 
 **None of this changes the stored cue or its embedding.** Outline input paging is separate from cue storage and indexing. If a single cue is too long for the embedding server, the current embedding path rejects it; outline paging does not automatically fix that embedding request.
 
@@ -812,7 +815,7 @@ flowchart TD
 
 | In order | Function | Input → output |
 | --- | --- | --- |
-| 1 | `_select_channels()` | Optional requested names and saved prompts → selected channel names. `None` means all available channels; unknown names fail. |
+| 1 | `_select_channels()` | Optional requested names, saved prompts, and store → selected populated channel names. `None` means all populated channels (omitting `"subtitles"` when no subtitles are indexed); unknown or empty channels fail. |
 | 2 | `_resolve_instruction()` | Request, saved prompts, general instruction → exact query instruction. A custom instruction overrides style; otherwise general/subtitles/visual style selects an instruction. |
 | 3 | `_embed_query()` | Query text, instruction, client, saved metadata → one `EmbeddingResult`. It checks model compatibility, dimensions, and normalization against the saved collection. |
 | 4 | `_score_channels()` | Store, evidence, query array, selected channels, `top_k` → `dict[channel][source_id] = score`. Uses two-stage retrieval for indexed channels (FAISS shortlist with clip-flood expansion → exact `float32` rerank via mmap `.npy`) and exact mmap scan for small/unindexed channels. |
@@ -892,27 +895,28 @@ flowchart LR
 
 [_build_context()][coordinator._build_context] is the coordinator's wrapper. It extracts any latest evidence page, asks `reader.parts(page)` for actual image/text attachments, and calls [build_decision_request()][context.build_decision_request]. It returns `(request, shown)`: the model request and the evidence views attached to it. The loop reuses those views for delivery tracking instead of parsing the same page again after generation.
 
-`build_decision_request()` assembles:
+`build_decision_request()` assembles a compact brief (omitting empty/zero boilerplate fields):
 
-- The exact original question and compact video overview.
-- Notebook status and step count.
-- Selected working-note previews, their IDs, sources, status, and whether the text is complete.
-- Query wording and candidate summaries, including clip windows and a few matching source IDs/scores.
-- The latest tool result, including continuation cursor when applicable.
-- Metadata about the latest successful follow-up search.
+- The exact original question and compact video overview (when `overview_basis != "unavailable"`).
+- Notebook step count and `max_frames_per_page`.
+- `inspected_evidence` (compressed frame/cue ID ranges covering both `notebook.presented` and the views attached to the current page, so the model knows attached sources are immediately citable).
+- Rolling `recent_actions` summaries (up to 6 steps) and selected working-note previews (when notes exist).
+- Query wording and candidate summaries with deduplicated `top_sources` (rounded timestamps/scores plus `"inspected": true` markers).
+- Compact `latest_tool_result` (for evidence pages, summarizes `tool`, `status`, `attached_frames`, `attached_cues`, `visual_window`, `next_cursor`, and any no-progress `notice` without repeating raw UUIDs or per-frame pixel dimensions).
+- Metadata about the latest successful follow-up search, when present.
 - The latest original-evidence attachments, when a read action has prepared a page.
-- `DECISION_PROMPT`, which explains the job, the tools, and the distinction between navigation hints and evidence.
-- `ActionRequest.model_json_schema()`, which describes valid output shapes.
+- `DECISION_PROMPT`, which explains the workflow, `"tool"`-first JSON examples, direct `top_sources` targeting, premise-mismatch handling, and the distinction between navigation hints and evidence.
+- `_action_schema()`, derived from `ActionRequest.model_json_schema()` with `RequestFinishAction` requiring `["tool", "answer", "sources", "gaps"]` and capping `answer` at 800 characters (inlined so both `lm-format-enforcer` and `llama.cpp` GBNF enforce it).
 
 It returns a `GenerationRequest`, the model-client package's common request object. The core does not build an HTTP response body here.
 
 ### What is deliberately small
 
-Defaults are up to eight full candidate summaries, two source matches per query hit, five note previews, and 240 characters per note preview. Some extra candidate IDs can be listed without full summaries. These are presentation choices, not deletion from the underlying evidence or notebook.
+Defaults are up to eight full candidate summaries, up to four deduplicated `top_sources` per clip, five note previews, and 240 characters per note preview. Some extra candidate IDs can be listed without full summaries. These are presentation choices, not deletion from the underlying evidence or notebook.
 
-`_candidate_summaries()` puts the latest follow-up candidates before the initial queue, deduplicates clip IDs, and records which query/rank produced each hit. `_note_summaries()` prioritizes active notes and recent updates.
+`_candidate_summaries()` puts the latest follow-up candidates before the initial queue, deduplicates clip IDs and matched sources across queries (keeping each source's highest score), and marks already-inspected sources. `_note_summaries()` prioritizes active notes and recent updates.
 
-If the complete request does not fit, the builder removes optional candidate summaries, then extra candidate IDs, then note previews. It reports omitted counts. It does **not** cut the original question or silently shorten the latest original-evidence text inside this builder. If the essential request still cannot fit, it raises `ContextBudgetError`.
+If the complete request does not fit, the builder removes optional candidate summaries, then extra candidate IDs, then `recent_actions`, then note previews, then `inspected_evidence`. It reports omitted counts where applicable. It does **not** cut the original question or silently shorten the latest original-evidence text inside this builder. If the essential request still cannot fit, it raises `ContextBudgetError`.
 
 Not all notes or past tool outputs are automatically sent on every turn. There is also no invisible persistent conversation inside the VLM server. The brief explicitly reconstructs the context for the next generation.
 
@@ -921,16 +925,16 @@ Not all notes or past tool outputs are automatically sent on every turn. There i
 For example:
 
 ```json
-{"action":{"tool":"open_clip","clip_id":1,"cursor":null}}
+{"action":{"tool":"open_clip","clip_id":1,"start_seconds":43.0,"cursor":null}}
 ```
 
-[_choose_action()][coordinator._choose_action] calls the VLM, checks usage and completion, parses this with `ActionRequest.model_validate_json()`, and returns an `OpenClipAction` Python object.
+[_choose_action()][coordinator._choose_action] calls the VLM, checks usage and completion, and parses the action via `_parse_action()` using a discriminated `TypeAdapter(Annotated[ToolAction, Field(discriminator="tool")]).validate_json(...)`. Keeping `ActionRequest.action` as an undiscriminated union preserves `"anyOf"` in JSON Schema (required by `lm-format-enforcer`), while the discriminated adapter yields a single focused validation error instead of errors across all eight tool schemas.
 
 If the response is truncated or invalid, `_action_attempt()` adds short correction feedback and tries again within `max_attempts`. It fits feedback by shortening the feedback itself, not by removing the original request. Transient endpoint failures can have a short retry delay. There is no deliberate delay between every successful action.
 
 ### What “tool calling” means in this implementation
 
-The model sees tool descriptions and a JSON Schema. It outputs a JSON action. Python dispatches the resulting action object.
+The model sees tool descriptions and a JSON Schema. It outputs a JSON action. Python dispatches the resulting action object. Every `ToolAction` contract declares `"tool"` as its first required field so field-order-enforcing structured decoders lock the chosen tool before any arguments are generated.
 
 This is **application-managed structured actions**. The current clients do not send provider-native `tools` definitions or consume native `tool_calls`; the VLM client rejects unexpected native tool calls. The model still chooses which tool to request, but the mechanism is our schema and dispatcher.
 
@@ -939,7 +943,7 @@ The eight possible action types are:
 | Action | What the model controls | What Python does with it |
 | --- | --- | --- |
 | `SearchAction` | Query, style, optional channels/instruction, `top_k` | Search the saved collection. |
-| `OpenClipAction` | Clip ID and optional cursor | Prepare a page of that clip's frames and overlapping cues. |
+| `OpenClipAction` | Clip ID, optional `start_seconds`, and optional cursor | Prepare a page of that clip's frames and overlapping cues starting from `start_seconds` (accepting overlapping cue start times) or the clip start. |
 | `OpenNeighborAction` | Anchor clip, previous/next, cursor | Resolve the adjacent fixed clip and prepare its page. |
 | `ReadSourcesAction` | Specific frame/cue references, cursor | Prepare only those originals. |
 | `ReadOutlineAction` | Optional section ID, cursor | Read navigation summaries. |
@@ -998,22 +1002,22 @@ For text views, `start` and `end` are **character positions**, not seconds. For 
 
 ```text
 Text: visual window 30–60s; cue timing may extend outside the window
-Text: Cue 1 [23s–35s]; characters [0:...] of ...
+Text: Cue source_id=1 [23s–35s]; characters [0:...] of ...
 Text: "The housing has a crack, so tightening the cap will not fix the leak."
-Text: Frame 30: actual 30s, requested 30s; source 1920×1080
+Text: Frame source_id=30 (time 30s, 1920×1080):
 Image: inline data URL containing that PNG's original bytes
 ...
 ```
 
-The page metadata is small enough to log. The image bytes are loaded when building model content; they are not copied into every notebook event.
+Explicit `source_id=<id>` labels prevent smaller VLMs from confusing frame dimensions (such as `1920`) with source IDs. The page metadata is small enough to log. The image bytes are loaded when building model content; they are not copied into every notebook event.
 
 ### Follow the reader's methods
 
 | Method | Input → output | Job |
 | --- | --- | --- |
 | [EvidenceReader.__init__()][evidence.EvidenceReader.__init__] | Prepared evidence, outline, request budget → reader | Build ID lookup dictionaries for frames, cues, clips, and outline sections. Keep a cache for encoded images used in the current page. |
-| [_select()][evidence.EvidenceReader._select] | Read action → ordered targets, optional visual window, notice | Resolve clip/neighbor/source/outline selection. Clip targets combine frames and cues in chronological order. |
-| [read()][evidence.EvidenceReader.read] | Read action and `can_show(page)` callback → fitting `EvidencePage` | Apply continuation position, add fitting items, and return a cursor when material remains. |
+| [_select()][evidence.EvidenceReader._select] | Read action → ordered targets, optional visual window, notice | Resolve clip/neighbor/source/outline selection. Clip targets combine frames and cues in chronological order, and optional `OpenClipAction.start_seconds` filters targets with `end > start_seconds` (allowing overlapping cue start times before `clip.start_seconds`). |
+| [read()][evidence.EvidenceReader.read] | Read action and `can_show(page)` callback → fitting `EvidencePage` | Apply continuation position, optimistically test a maximal page via `_greedy_page()` first (avoiding repeated vision tokenization), fall back to incremental fitting when needed, and return a concise human-readable `next_cursor` (e.g. `clip1@43:6`, `src-f43n2:4`, `outline0:1`) when material remains. |
 | [parts()][evidence.EvidenceReader.parts] | Page → tuple of `Text` and `Image` parts | Attach source labels, timestamps, actual text slices, and original image bytes. |
 | `_text()` | Text kind and ID → full original cue/outline/overview text | Resolve the text catalog before slicing a presentation. |
 | `_image()` | Frame view → `Image` | Read/encode the PNG, reusing the current page's encoded image when possible. |
@@ -1262,7 +1266,7 @@ Each gap/contradiction is at most 400 characters. A supported review must have s
 | --- | --- | --- |
 | `review_answer()` | Proposal and run components → tool-result dictionary | Validate eligibility, coordinate paging and assessment, track coverage, and preserve review progress. |
 | `_page_fits()` in `review.py` | Proposed review page and review context → boolean | Count the actual review request, which differs from an investigator decision request. |
-| `_review_request()` | Question, answer, previous assessment, page, reader, budget → `GenerationRequest` | Add `REVIEW_PROMPT`, current originals, and `AnswerReview` schema. |
+| `_review_request()` | Question, answer, previous assessment, seen sources, page, reader, budget → `GenerationRequest` | Add `REVIEW_PROMPT`, explicit `shown_sources` list (valid `source_kind`/`source_id` objects), current originals, and `AnswerReview` schema requiring `["summary", "verdict", "sources", "gaps", "contradictions"]` (reasoning in a concise <=800-char `summary` before committing to `verdict`). |
 | `_assess_page()` | Request, VLM, limits, set of sources shown in this review → `(AnswerReview, GenerationResult)` | Obtain a completed, valid assessment; reject invented review source IDs; retry bounded failures/invalid output. |
 | `_record_review()` | JSON-compatible event → flushed line in `reviews.jsonl` | Preserve the started proposal and completed page checks with views, model identity, and usage. |
 | `_review_error()` | Message → error tool result | Give the coordinator feedback without declaring support. |
@@ -1405,30 +1409,45 @@ Run from the repository root:
 uv sync --all-packages --locked
 ```
 
-Start each required service in its own terminal:
+Start the embedding service (port `8001`) and **one** VLM service (port `8002`) in separate terminals:
 
 ```bash
+# Embedding server (always required for indexing and investigation)
 uv run --package video-mammoth-embedding-server uvicorn video_mammoth_embedding_server.app:create_app --factory --host 127.0.0.1 --port 8001
 ```
 
+Choose either the built-in Hugging Face VLM server or an external OpenAI-compatible `llama-server` (`llama.cpp`) on port `8002` (select the matching `[vlm]` preset in `config/models.toml`):
+
 ```bash
+# Option A: llama-server (llama.cpp GGUF + mmproj, e.g. Qwen3.5-4B UD-Q4_K_XL)
+llama-server \
+  -m ~/.local/share/models/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf \
+  --mmproj ~/.local/share/models/Qwen3.5-4B-GGUF/mmproj-F16.gguf \
+  --alias Qwen3.5-4B-UD-Q4_K_XL \
+  --host 127.0.0.1 --port 8002 \
+  -c 16384 -np 1 -ngl 99 -fa on \
+  --image-min-tokens 256 --image-max-tokens 1024 \
+  --jinja --reasoning on --reasoning-format deepseek --reasoning-budget 640 \
+  --temp 0.6 --top-p 0.95 --top-k 20 --presence-penalty 1.5
+
+# Option B: Built-in Hugging Face VLM server (Qwen/Qwen3.5-2B or LiquidAI/LFM3-VL-2B via config/servers.toml)
 uv run --package video-mammoth-vlm-server uvicorn video_mammoth_vlm_server.app:create_app --factory --host 127.0.0.1 --port 8002
 ```
 
-`GET /health` on each port reports its model and loaded settings. The VLM health response additionally reports busy/ready and JSON Schema support. The embedding health response reports ready; its inference lock serializes requests rather than exposing a busy health state. These are inference endpoints, not job status endpoints for preparation or investigations.
+`GET /health` on the Hugging Face servers reports the model and loaded settings (the VLM server also reports busy/ready and JSON Schema support). `llama-server` exposes `/health`, `/props` (`n_ctx` and vision modality), `/v1/models`, and `/tokenize`; `--reasoning-format deepseek` places `<think>` output in `reasoning_content` so `message.content` carries clean final text/JSON. These are inference endpoints, not job status endpoints for preparation or investigations.
 
-Server settings are selected in this order: explicit `create_app(config_path=...)`, then `VIDEO_MAMMOTH_SERVER_CONFIG`, then the workspace's `config/servers.toml`. Each service reads its own TOML section at startup. Restart that service to load changed settings. Client profiles and embedding prompts are loaded when their explicit loader functions are called; editing those files does not mutate existing objects.
+Server settings for the built-in Hugging Face servers are selected in this order: explicit `create_app(config_path=...)`, then `VIDEO_MAMMOTH_SERVER_CONFIG`, then the workspace's `config/servers.toml`. Each service reads its own TOML section at startup. Restart that service to load changed settings. Client profiles and embedding prompts are loaded when their explicit loader functions are called; editing those files does not mutate existing objects.
 
 Current **TOML values** are listed below. They are configuration choices, not architectural constants; class defaults can differ when a different settings file omits a field.
 
 | Boundary | Current configuration |
 | --- | --- |
-| VLM client | `http://127.0.0.1:8002/v1`, `Qwen/Qwen3.5-2B`, 120-second request timeout, images/schema/temperature supported. |
-| Embedding client | `http://127.0.0.1:8001/v1`, `Qwen/Qwen3-VL-Embedding-2B`, 90-second timeout, multimodal `content` input, explicit `instruction`, symmetric purpose mode, expected 2048 dimensions, L2 normalization. |
-| VLM runtime | CUDA, auto dtype, SDPA, cached model files required; 8192 context tokens, 32 images and 64 messages maximum, 65,536–262,144 image preprocessing pixels. |
-| VLM generation | Thinking enabled, up to 2048 thinking tokens, at least 256 final-answer tokens reserved, default total output 768, ceiling 4096; temperature 1.0, `top_p=0.95`, `top_k=20`. |
-| Embedding runtime | CUDA, auto dtype, SDPA, model downloads allowed if absent; GPU batch 4, at most 64 request items, 8192 input tokens per item, 4096–1,048,576 preprocessing pixels. |
-| Embedding perspectives | `ocr`, `objects`, `attributes`, `relationships`, `scene_actions`, plus subtitle cue indexing/query instructions. |
+| VLM client (`config/models.toml`) | `http://127.0.0.1:8002/v1`, active preset `Qwen3.5-4B-UD-Q4_K_XL` (`llama-server`, temp `0.6`, `max_output_tokens=1536`), with commented HF presets for `Qwen/Qwen3.5-2B` (temp `0.2`) and `LiquidAI/LFM3-VL-2B` (temp `0.1`); 120-second timeout, images/schema/temperature supported. |
+| Embedding client (`config/models.toml`) | `http://127.0.0.1:8001/v1`, `Qwen/Qwen3-VL-Embedding-2B`, 90-second timeout, multimodal `content` input, explicit `instruction`, symmetric purpose mode, expected 2048 dimensions, L2 normalization. |
+| HF VLM runtime (`config/servers.toml`) | Active `Qwen/Qwen3.5-2B` (`trust_remote_code=false`, `local_files_only=true`) with commented `LiquidAI/LFM3-VL-2B` (`trust_remote_code=true`, `local_files_only=false`); CUDA, auto dtype, SDPA, `transformers==5.21.0`; 8192 context tokens, 32 images and 64 messages maximum, 65,536–262,144 image preprocessing pixels. |
+| HF VLM generation (`config/servers.toml`) | Thinking enabled, up to 640 thinking tokens, at least 256 final-answer tokens reserved, default/ceiling output 1536; Qwen3.5 sampling `temperature=0.2`, `top_p=0.95`, `top_k=20`, `repetition_penalty=1.1` (LFM3 alternate `temperature=0.1`, `top_p=1.0`, `top_k=50`, `repetition_penalty=1.1`). |
+| Embedding runtime (`config/servers.toml`) | CUDA, auto dtype, SDPA, model downloads allowed if absent; GPU batch 4, at most 64 request items, 8192 input tokens per item, 4096–1,048,576 preprocessing pixels. |
+| Embedding perspectives (`config/embedding_prompts.toml`) | `ocr`, `objects`, `attributes`, `relationships`, `scene_actions`, plus subtitle cue indexing/query instructions. |
 
 Neither current local client profile names an API key environment variable. For an external endpoint, `api_key_env` selects the variable to resolve. The factory does not automatically read a `.env` file: the caller or launcher must make variables available in the environment. Do not put keys into saved prompts, notebooks, or committed configuration.
 
@@ -1513,19 +1532,21 @@ Both runtimes select inference dtype from settings, require CUDA, and release mo
 
 ### Thinking and structured JSON
 
-The current server TOML enables thinking. Its maximum thinking allowance is 2048 tokens, minimum answer reservation is 256 tokens, and maximum request output ceiling is 4096 tokens. A caller's smaller output request still takes precedence over that ceiling.
+The current HF server TOML enables thinking with a maximum thinking allowance of 640 tokens, minimum answer reservation of 256 tokens, and default/ceiling output of 1536 tokens. A caller's smaller output request still takes precedence over that ceiling.
 
-With current thinking settings, requests below 258 output tokens are rejected: the runtime requires space for the answer reserve plus thinking/closing overhead. A 768-token request does not gain a separate 2048-token thinking allowance. Both thinking and the final answer must fit inside that request's 768-token total; a larger allowance must be requested explicitly, within the server ceiling and full context budget.
+With current thinking settings, requests below 258 output tokens are rejected: the runtime requires space for the answer reserve plus thinking/closing overhead. Both thinking and the final answer must fit inside the request's total output budget, within the server ceiling and full context budget.
 
 `_ThinkingBudget` ends the thinking phase when its allowance is reached, while reserving answer space. Thinking may also finish naturally earlier. Total output usage counts generated thinking and final-answer tokens together; the response text contains only the final answer portion.
 
-For structured requests, `JSONDecoder` builds reusable tokenizer lookup data. `constrain()` creates a schema parser and `_JSONConstraint` for this generation. During the answer phase, `_JSONConstraint.__call__()` keeps model scores only for tokens allowed by the current JSON prefix/schema and sets all other scores to negative infinity. Hugging Face generation then chooses from the remaining allowed tokens. It does not call the model a second time merely because an invalid token scored highly.
+For structured requests, `JSONDecoder` builds reusable tokenizer lookup data. `constrain()` normalizes local `$ref` sibling constraints via `_merge_ref_siblings()` (so `maxLength` next to `$ref` is respected), creates a schema parser with `max_consecutive_whitespaces = 2` and `force_json_field_order = True` (forcing `"tool"` first inside `ActionRequest` and `"summary"` before `"verdict"` inside `AnswerReview`), and returns `_JSONConstraint`. During the answer phase, `_JSONConstraint.__call__()` keeps model scores only for tokens allowed by the current JSON prefix/schema and sets all other scores to negative infinity. Hugging Face generation then chooses from the remaining allowed tokens. It does not call the model a second time merely because an invalid token scored highly.
 
 JSON constraints wait until thinking has ended. EOS is allowed only after a complete JSON value is possible; the finished text is validated again. Schema enforcement controls structure, not factual truth, useful search wording, or whether a chosen action will succeed.
 
+When using `llama-server` (`llama.cpp`), `response_format` JSON schemas are enforced natively via GBNF grammars and thinking is bounded and separated via `--reasoning-budget` and `--reasoning-format deepseek`.
+
 ### Token counting without loading a second VLM
 
-[LocalTokenCounter][counting.LocalTokenCounter] loads the local processor, not model weights. Its `__call__(GenerationRequest)` uses the same chat template, thinking setting, and image-processing size to count full input tokens. This includes processed image tokens, which a text-only tokenizer count would miss.
+[LocalTokenCounter][counting.LocalTokenCounter] loads the local processor, not model weights. Its `__call__(GenerationRequest)` uses the same chat template, thinking setting, and image-processing size to count full input tokens. This includes processed image tokens, which a text-only tokenizer count would miss. When talking to `llama-server`, callers can instead count text via `POST /tokenize` plus a conservative per-image token allowance matching `--image-max-tokens`.
 
 The caller supplies this counter to core. It is not a hidden hardcoded dependency of `investigate()` on this particular local VLM server. A different provider needs a suitable counter and compatible capability/settings choices. Changing only a URL works only when the new endpoint actually supports the expected wire format and requested features; multimodal embedding extensions are not universal.
 
@@ -1547,7 +1568,7 @@ Thirty seconds is an evidence organization rule. It is not a guarantee that all 
 | `safety_tokens` | Additional space left unused to reduce counting/settings mismatch risk. |
 | `max_input_tokens` | Computed: context minus output minus safety. |
 
-For example, `8192 - 4096 - 256 = 3840` input tokens. These numbers illustrate a caller budget; they are not a fixed global budget automatically installed by the coordinator.
+For example, `8192 - 1536 - 256 = 6400` input tokens (or `16384 - 1536 - 256 = 14592` with `llama-server -c 16384`). These numbers illustrate a caller budget; they are not a fixed global budget automatically installed by the coordinator.
 
 `input_tokens_fit()` compares an assembled count with that input allowance. `check_request_budget()` is a standalone validator for raw frame/cue lists and token totals; planning uses it with no raw evidence. The normal evidence reader instead limits page counts/characters and checks the full upcoming request.
 
@@ -1626,7 +1647,7 @@ memory/filter-example/
     result.json                     # Completed or incomplete final outcome
 ```
 
-The manifest stores relative frame paths, but source video/SRT identities retain their resolved paths, sizes, and modification times. Those identities are file-stat checks, not source-content hashes. Original input files are not copied into the preparation. Each vector chunk separately has a SHA-256 checksum in collection metadata and contains an `int64` `frame_ids` or `cue_ids` tensor plus a `float32` `vectors` matrix; source text, paths, and times remain in the preparation catalog.
+The manifest stores relative frame paths, but source video/SRT identities retain their resolved paths, sizes, and modification times. Those identities are file-stat checks, not source-content hashes. Original input files are not copied into the preparation. Each channel's `ids.npy` (`int64`) and `vectors.npy` (`float32`, memory-mapped) have SHA-256 checksums recorded in `metadata.json`, and optional FAISS sidecar files under `indexes/` carry their own SHA-256 checksums; source text, paths, and times remain in the preparation catalog.
 
 Source media, `data/`, `memory/`, `runs/`, model weights, vector files, environments, caches, and credentials are ignored by Git. Source code, TOML settings, `pyproject.toml`, `uv.lock`, and this document are tracked. Preparation and embedding publication require new output directories; they do not silently overwrite a collection. A caller selects paths rather than relying on one hardcoded video folder.
 
@@ -1644,7 +1665,7 @@ This is enough infrastructure to write a **small full-path test caller before im
 - Evidence/notebook continuations are available, but there is no durable model-managed pending-work queue that automatically resurfaces every unread cursor.
 - The current notebook tool reads current notes, not arbitrary earlier journal events. Useful long-term investigation memory depends on the notes the model chooses to save.
 - Notebook journal recovery is implemented. Full coordinator/review/indexing resume is not.
-- Search scans selected vector chunks on CPU and retains score dictionaries. Chunking bounds loaded tensor caching; it does not by itself prove speed or total memory use for 10-hour videos. Full long-video benchmarking is still needed.
+- Search uses two-stage ANN + exact `float32` mmap reranking for channels above 4,096 rows and exact mmap scan for smaller channels. Full 10-hour throughput and memory benchmarks are still needed.
 - There are no lexical transcript search, search time-range filters/pagination, channel-balanced ranking, or dynamic interval resampling tools in this rewrite.
 - Evidence uses saved still frames and supplied subtitles. There is no audio understanding, automatic speech transcription, or native video playback tool here.
 - API, CLI, web integration, and a maintained test suite are not implemented in their placeholder directories.
@@ -1754,7 +1775,7 @@ The source links below target the inspected definitions. Line numbers are naviga
 
 | Component | Main definitions and remaining helper roles |
 | --- | --- |
-| Video | [probe_video()][video.probe_video], [sample_frames()][video.sample_frames]. `_seconds`/`_frame_rate` parse metadata, `_sampling_times` validates requests, `_save_png` saves one image. |
+| Video | [probe_video()][video.probe_video], `sample_times_for_fps()`, [sample_frames()][video.sample_frames]. `_seconds`/`_frame_rate` parse metadata, `_sampling_times`/`_midpoint_times` validate or generate timestamps inside playable stream bounds, `_save_png` saves one image. |
 | SRT | [read_srt()][subtitles.read_srt], `_timestamp_seconds`. Parse complete cues without changing their original intervals. |
 | Clip references | [create_segments()][segments.create_segments], [get_segment_cues()][segments.get_segment_cues], [get_referenced_cues()][segments.get_referenced_cues], [get_neighbor()][segments.get_neighbor]. Create/resolve fixed windows, unique referenced cues, and adjacent clips. |
 | Prepared storage | [identify_source()][prepared.identify_source], [validate_prepared()][prepared.validate_prepared], [save_prepared()][prepared.save_prepared], [load_prepared()][prepared.load_prepared]. File identity, catalog checks, and manifest persistence. |
@@ -1793,13 +1814,13 @@ This table records prior checks and current code coverage. It is not a claim tha
 
 | Area | Evidence so far | Still unverified or deferred |
 | --- | --- | --- |
-| Preparation | Live frame sampling and manifest reload have passed; fixed windows/shared cues have also been checked with fixtures. | Broader subtitle alignment and difficult media inputs. |
-| Embedding and storage | A previous live collection saved/reloaded 2698 vectors: 449 frames × 5 channels + 453 referenced cues, 2048 dimensions, six float32 `.pt` chunks. | Performance tuning; that run took at least 20 minutes by the user's report. The collection was deleted during cleanup. |
-| Search | Live general/all-channel, OCR/all-channel, and OCR/OCR-only requests returned ranked clips and source matches. | Systematic relevance evaluation and cross-channel score behavior. |
-| VLM endpoint | Live image generation and repeated structured search-planning requests completed with the configured Qwen VLM. | Sustained generation quality through a whole investigation. |
-| Investigation tools and persistence | Focused offline checks covered evidence pages, unchanged image bytes, cue continuations, source eligibility, note writes/reload, journal recovery, review acceptance/rejection, and stopping/error paths. | Full live question → evidence inspection → follow-up → answer review → saved outcome. |
-| Whole workspace | Root migration checks passed imports, default configuration resolution, source formatting, and an offline fixture workflow through preparation, storage, search, investigation, review, and finished-run reload. | A repeatable maintained suite in `tests/`. |
-| Long videos | Chunked writes/reads and bounded tensor caching are implemented. | Representative 10-hour throughput and total-memory measurements. |
+| Preparation | Live frame sampling and manifest reload have passed (including non-zero media start timestamps); fixed windows/shared cues verified. | Broader subtitle alignment and difficult media inputs. |
+| Embedding and storage | Live `schema_version = 3` memory-mapped `.npy` collections and tiered FAISS sidecars (`HNSWFlat`, `HNSWSQ8`, rotated `IVFRaBitQ4`) have been built, verified, and reloaded. | Large-scale indexing speed tuning. |
+| Search | Two-stage FAISS shortlist + exact `float32` mmap rerank verified on real indexed video (`0.0s` query latency) and synthetic large-scale tier checks. | Systematic relevance evaluation and cross-channel score calibration. |
+| VLM backends | Live multi-step investigations completed on both `LiquidAI/LFM3-VL-2B` and `Qwen/Qwen3.5-2B` via the HF runtime; `llama-server` (`Qwen3.5-4B-UD-Q4_K_XL` + `mmproj-F16`) CUDA startup and vision encoding verified. | Long-horizon multi-video accuracy benchmarking across 4B+ models. |
+| Investigation loop and review | Full live end-to-end investigations (outline, search plan, initial search, evidence inspection, answer review, and `completed` outcomes with verified timestamps) passed for both visual and subtitle questions on `LFM3-VL-2B` and `Qwen3.5-2B`. | Automated regression evaluation across diverse video lengths and multi-part questions. |
+| Whole workspace | `ruff check`, `ruff format --check`, config loading, and schema/contract validation pass across all packages. | A repeatable maintained suite in `tests/`. |
+| Long videos | Memory-mapped `.npy` storage and tiered FAISS sidecars are implemented. | Representative 10-hour end-to-end throughput and total-memory measurements. |
 
 ### Next verification: one complete live investigation
 
