@@ -1,6 +1,13 @@
 [vlm]
 base_url = "http://127.0.0.1:8002/v1"
+# Active VLM: Qwen/Qwen3.5-2B
 model = "Qwen/Qwen3.5-2B"
+temperature = 1.0
+
+# Alternate VLM: LiquidAI/LFM3-VL-2B (uncomment these and comment the Qwen lines above)
+# model = "LiquidAI/LFM3-VL-2B"
+# temperature = 0.1
+
 timeout_seconds = 120.0
 
 supports_images = true
@@ -9,7 +16,6 @@ supports_temperature = true
 
 max_output_tokens = 768
 token_limit_parameter = "max_tokens"
-temperature = 1.0
 
 
 [embeddings]
