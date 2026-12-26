@@ -21,6 +21,7 @@ class VLMSettings(BaseModel):
     dtype: Literal["auto", "bf16", "fp16"] = "auto"
     attn_implementation: str = Field(default="sdpa", min_length=1, pattern=r"\S")
     local_files_only: bool = True
+    trust_remote_code: bool = False
 
     context_tokens: int = Field(default=8192, gt=0)
     min_image_pixels: int = Field(default=65536, gt=0)
@@ -36,6 +37,7 @@ class VLMSettings(BaseModel):
     default_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
     top_k: int = Field(default=0, ge=0)
+    repetition_penalty: float = Field(default=1.0, gt=0.0)
 
     @model_validator(mode="after")
     def validate_limits(self) -> Self:

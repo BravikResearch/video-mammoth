@@ -86,6 +86,7 @@ class VLMRuntime:
             self.model_id,
             revision=self.settings.revision,
             local_files_only=self.settings.local_files_only,
+            trust_remote_code=self.settings.trust_remote_code,
         )
         if (
             self.settings.enable_thinking
@@ -109,6 +110,7 @@ class VLMRuntime:
                 self.model_id,
                 revision=self.settings.revision,
                 local_files_only=self.settings.local_files_only,
+                trust_remote_code=self.settings.trust_remote_code,
                 dtype=dtype,
                 attn_implementation=self.settings.attn_implementation,
             )
@@ -202,6 +204,8 @@ class VLMRuntime:
                 top_p=self.settings.top_p,
                 top_k=self.settings.top_k,
             )
+        if self.settings.repetition_penalty != 1.0:
+            options["repetition_penalty"] = self.settings.repetition_penalty
 
         eos = self.model.generation_config.eos_token_id
         eos_ids = (eos,) if isinstance(eos, int) else tuple(eos or ())

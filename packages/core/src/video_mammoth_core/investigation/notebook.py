@@ -166,7 +166,7 @@ def read_notebook(
         default=0,
     )
     target = "all" if action.entry_id is None else str(action.entry_id)
-    binding = f"{notebook.run_id}:{revision}:{target}"
+    binding = f"{notebook.run_id.hex[:8]}:{revision}:{target}"
 
     start = 0
     if action.cursor is not None:

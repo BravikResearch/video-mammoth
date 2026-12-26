@@ -17,6 +17,7 @@ class LocalTokenCounter:
             settings.model_id,
             revision=settings.revision,
             local_files_only=settings.local_files_only,
+            trust_remote_code=settings.trust_remote_code,
         )
         self.processor.image_processor.size = {
             "shortest_edge": settings.min_image_pixels,

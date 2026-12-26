@@ -1,6 +1,5 @@
 import json
 from collections.abc import Callable
-from hashlib import sha256
 from typing import Literal
 
 from pydantic import JsonValue
@@ -30,6 +29,10 @@ type Target = tuple[
     Literal["frame", "cue", "overview", "outline"],
     int,
 ]
+
+
+def _format_cursor(binding: str, index: int, offset: int) -> str:
+    return f"{binding}:{index}" if offset == 0 else f"{binding}:{index}:{offset}"
 
 
 def page_result(page: EvidencePage) -> dict[str, JsonValue]:
@@ -70,20 +73,20 @@ class EvidenceReader:
         """Build a page that fits the complete next model request."""
         targets, window, notice = self._select(action)
 
-        identity = {
-            "preparation_id": str(self.evidence.preparation_id),
-            "outline_id": self.outline.cache_id,
-            "action": action.model_dump(
-                mode="json",
-                exclude={"cursor"},
-            ),
-        }
-        binding = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        binding = self._cursor_binding(action)
 
         index, offset = 0, 0
 
         if action.cursor is not None:
-            prefix, raw_index, raw_offset = action.cursor.rsplit(":", 2)
+            parts = action.cursor.split(":")
+            if len(parts) not in (2, 3):
+                raise ValueError(
+                    f"Invalid cursor {action.cursor!r}. "
+                    "Use cursor=null to start reading, or pass the exact next_cursor returned by the same tool."
+                )
+            prefix = parts[0]
+            raw_index = parts[1]
+            raw_offset = parts[2] if len(parts) == 3 else "0"
 
             if (
                 prefix != binding
@@ -91,7 +94,8 @@ class EvidenceReader:
                 or not raw_offset.isdecimal()
             ):
                 raise ValueError(
-                    "Cursor belongs to another tool, target, or preparation."
+                    f"Cursor {action.cursor!r} does not match this target (expected prefix {binding!r}). "
+                    "Use cursor=null when starting a new clip, timestamp, or tool."
                 )
 
             index, offset = int(raw_index), int(raw_offset)
@@ -108,6 +112,20 @@ class EvidenceReader:
                 raise ValueError("Cursor text offset is outside its source.")
 
         self._images.clear()
+
+        # Optimistically test the maximal page under item/char caps first to avoid
+        # re-running vision tokenization on every incremental view when the page fits.
+        greedy = self._greedy_page(
+            action.tool,
+            targets,
+            index,
+            offset,
+            binding=binding,
+            window=window,
+            notice=notice,
+        )
+        if greedy is not None and can_show(greedy):
+            return greedy
 
         page = EvidencePage(
             preparation_id=self.evidence.preparation_id,
@@ -158,7 +176,7 @@ class EvidenceReader:
                     next_index, next_offset = index, view.end
 
                 cursor = (
-                    f"{binding}:{next_index}:{next_offset}"
+                    _format_cursor(binding, next_index, next_offset)
                     if next_index < len(targets)
                     else None
                 )
@@ -243,10 +261,9 @@ class EvidenceReader:
                 parts.append(
                     Text(
                         text=(
-                            f"Frame {frame.frame_id}: "
-                            f"actual {frame.presentation_seconds:g}s, "
-                            f"requested {frame.requested_seconds:g}s; "
-                            f"source {view.width}×{view.height}."
+                            f"Frame source_id={frame.frame_id} "
+                            f"(time {frame.presentation_seconds:g}s, "
+                            f"{view.width}×{view.height}):"
                         )
                     )
                 )
@@ -261,7 +278,7 @@ class EvidenceReader:
                 if view.kind == "cue":
                     cue = self.cues[view.source_id]
                     label = (
-                        f"Cue {cue.cue_id} "
+                        f"Cue source_id={cue.cue_id} "
                         f"[{cue.start_seconds:g}s–{cue.end_seconds:g}s]"
                     )
                 elif view.kind == "outline":
@@ -375,6 +392,24 @@ class EvidenceReader:
                 )
             )
 
+            if isinstance(action, OpenClipAction) and action.start_seconds is not None:
+                min_start = min(
+                    (self.cues[cue_id].start_seconds for cue_id in clip.cue_ids),
+                    default=clip.start_seconds,
+                )
+                earliest = min(clip.start_seconds, min_start)
+                if not (earliest <= action.start_seconds < clip.end_seconds):
+                    raise ValueError(
+                        f"start_seconds {action.start_seconds:g} is outside clip "
+                        f"{clip.clip_id} [{earliest:g}, {clip.end_seconds:g})."
+                    )
+                filtered = [
+                    item
+                    for item in targets
+                    if self._target_end_seconds(item) > action.start_seconds
+                ]
+                targets = filtered or targets[-1:]
+
             return (
                 targets,
                 (clip.start_seconds, clip.end_seconds),
@@ -410,6 +445,97 @@ class EvidenceReader:
             None,
             "Navigation summary; not original evidence.",
         )
+
+    def _greedy_page(
+        self,
+        tool: Literal["open_clip", "open_neighbor", "read_sources", "read_outline"],
+        targets: list[Target],
+        index: int,
+        offset: int,
+        *,
+        binding: str,
+        window: tuple[float, float] | None,
+        notice: str,
+    ) -> EvidencePage | None:
+        views: list[EvidenceView] = []
+        image_count = text_chars = 0
+        cursor: str | None = None
+
+        while index < len(targets):
+            kind, source_id = targets[index]
+
+            if kind == "frame":
+                if image_count >= self.budget.max_frames:
+                    break
+                frame = self.frames[source_id]
+                view = EvidenceView(
+                    kind="frame",
+                    source_id=source_id,
+                    width=frame.width,
+                    height=frame.height,
+                )
+                image_count += 1
+                next_index, next_offset = index + 1, 0
+            else:
+                text = self._text(kind, source_id)
+                length = min(
+                    len(text) - offset,
+                    self.budget.max_subtitle_chars - text_chars,
+                )
+                if length <= 0:
+                    break
+                view = EvidenceView(
+                    kind=kind,
+                    source_id=source_id,
+                    start=offset,
+                    end=offset + length,
+                )
+                text_chars += length
+                if view.end < len(text):
+                    next_index, next_offset = index, view.end
+                else:
+                    next_index, next_offset = index + 1, 0
+
+            views.append(view)
+            index, offset = next_index, next_offset
+            cursor = (
+                _format_cursor(binding, index, offset) if index < len(targets) else None
+            )
+            if offset:
+                break
+
+        if not views:
+            return None
+
+        return EvidencePage(
+            preparation_id=self.evidence.preparation_id,
+            tool=tool,
+            visual_window=window,
+            notice=notice,
+            views=tuple(views),
+            next_cursor=cursor,
+        )
+
+    def _cursor_binding(self, action: ReadAction) -> str:
+        if isinstance(action, OpenClipAction):
+            if action.start_seconds is None:
+                return f"clip{action.clip_id}"
+            return f"clip{action.clip_id}@{action.start_seconds:g}"
+        if isinstance(action, OpenNeighborAction):
+            return f"{action.direction}{action.clip_id}"
+        if isinstance(action, ReadSourcesAction):
+            first = action.sources[0]
+            return f"src-{first.source_kind[0]}{first.source_id}n{len(action.sources)}"
+        if action.section_id is None:
+            return "outline"
+        return f"outline{action.section_id}"
+
+    def _target_end_seconds(self, item: Target) -> float:
+        kind, source_id = item
+        if kind == "frame":
+            frame = self.frames[source_id]
+            return frame.presentation_seconds + frame.duration_seconds
+        return self.cues[source_id].end_seconds
 
     def _text(self, kind: str, source_id: int) -> str:
         if kind == "cue":

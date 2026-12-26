@@ -1,15 +1,26 @@
 [vlm]
 base_url = "http://127.0.0.1:8002/v1"
-model = "Qwen/Qwen3.5-2B"
+
+# Active VLM: llama.cpp server (Qwen3.5-4B UD-Q4_K_XL)
+model = "Qwen3.5-4B-UD-Q4_K_XL"
+temperature = 0.6
+
+# Alternate VLM: Hugging Face server (Qwen/Qwen3.5-2B)
+# model = "Qwen/Qwen3.5-2B"
+# temperature = 0.2
+
+# Alternate VLM: Hugging Face server (LiquidAI/LFM3-VL-2B)
+# model = "LiquidAI/LFM3-VL-2B"
+# temperature = 0.1
+
 timeout_seconds = 120.0
 
 supports_images = true
 supports_schema = true
 supports_temperature = true
 
-max_output_tokens = 768
+max_output_tokens = 1536
 token_limit_parameter = "max_tokens"
-temperature = 1.0
 
 
 [embeddings]

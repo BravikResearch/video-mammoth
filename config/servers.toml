@@ -1,9 +1,17 @@
 [vlm]
+# Active VLM: Qwen/Qwen3.5-2B
 model_id = "Qwen/Qwen3.5-2B"
+trust_remote_code = false
+local_files_only = true
+
+# Alternate VLM: LiquidAI/LFM3-VL-2B (uncomment these and comment the Qwen lines above)
+# model_id = "LiquidAI/LFM3-VL-2B"
+# trust_remote_code = true
+# local_files_only = false
+
 device = "cuda"
 dtype = "auto"               # auto, bf16, fp16
 attn_implementation = "sdpa"
-local_files_only = true
 # revision = "MODEL_REVISION"
 
 context_tokens = 8192
@@ -14,13 +22,22 @@ max_messages = 64
 
 # Turn on native thinking with true. max_tokens covers thinking + final answer.
 enable_thinking = true
-max_thinking_tokens = 2048  # Ends earlier if the model finishes thinking naturally
+max_thinking_tokens = 640  # Ends earlier if the model finishes thinking naturally
 min_answer_tokens = 256    # Reserved within each request's total max_tokens
-default_max_tokens = 768
-max_output_tokens = 4096  # Server ceiling for each request
-default_temperature = 1.0
+default_max_tokens = 1536
+max_output_tokens = 1536  # Server ceiling for each request
+
+# Active sampling: Qwen/Qwen3.5-2B settings
+default_temperature = 0.2
 top_p = 0.95
 top_k = 20
+repetition_penalty = 1.1
+
+# Alternate sampling: LFM3-VL-2B recommended settings
+# default_temperature = 0.1
+# top_p = 1.0
+# top_k = 50
+# repetition_penalty = 1.1
 
 [embeddings]
 model_id = "Qwen/Qwen3-VL-Embedding-2B"

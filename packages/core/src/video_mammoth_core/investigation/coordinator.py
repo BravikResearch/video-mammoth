@@ -2,14 +2,16 @@ import asyncio
 import json
 import math
 import os
+from collections import deque
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
+from typing import Annotated
 from uuid import uuid4
 
-from pydantic import JsonValue, ValidationError
+from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 from video_mammoth_models.contracts import (
     EmbeddingClient,
     GenerationRequest,
@@ -22,16 +24,17 @@ from video_mammoth_models.errors import ErrorKind, ModelClientError
 from video_mammoth_models.factory import ModelClients
 
 from ..contracts import (
-    ActionRequest,
     AnswerReview,
     EvidencePage,
     EvidenceView,
     InitialSearchResult,
     InvestigationLimits,
+    NotebookEvent,
     NotebookState,
     OpenClipAction,
     OpenNeighborAction,
     PreparedEvidence,
+    ReadNotebookAction,
     ReadOutlineAction,
     ReadSourcesAction,
     RequestBudget,
@@ -52,7 +55,7 @@ from .budget import (
     TokenCounterCache,
     input_tokens_fit,
 )
-from .context import build_decision_request
+from .context import build_decision_request, compress_id_ranges
 from .evidence import EvidenceReader, page_result
 from .notebook import open_notebook, record_step, save_notebook
 from .outline import TokenCounter, get_outline
@@ -62,6 +65,11 @@ from .tools import execute_search, execute_tool
 
 # JSON tool results and investigation outcomes.
 type Record = dict[str, JsonValue]
+
+_MAX_RECENT_ACTIONS = 6
+_ACTION_ADAPTER: TypeAdapter[ToolAction] = TypeAdapter(
+    Annotated[ToolAction, Field(discriminator="tool")]
+)
 
 
 async def investigate(
@@ -116,6 +124,7 @@ async def investigate(
         count_tokens = TokenCounterCache(count_tokens)
     vlm = _RunVLM(clients.vlm, limits.max_model_calls, started + limits.max_seconds)
     latest_result: Record | None = None
+    latest_page: EvidencePage | None = None
     latest_search: SearchResult | None = None
     last_review: Record = {}
     pending_action: ToolAction | None = None
@@ -125,6 +134,9 @@ async def investigate(
     outcome: Record = {"status": "incomplete", "reason": "Step limit reached."}
     seen: set[str] = set()
     no_progress = 0
+    recent_actions: deque[Record] = _load_recent_actions(
+        run_directory, notebook.run_id, _MAX_RECENT_ACTIONS
+    )
 
     try:
         async with asyncio.timeout(limits.max_seconds):
@@ -136,6 +148,7 @@ async def investigate(
                 cache_identity=outline_cache_identity,
                 budget=budget,
                 count_tokens=count_tokens,
+                max_attempts=limits.max_attempts,
             )
             plan = await plan_searches(
                 question,
@@ -179,7 +192,9 @@ async def investigate(
                     count_tokens=count_tokens,
                     reader=reader,
                     latest_result=latest_result,
+                    latest_page=latest_page,
                     latest_search=latest_search,
+                    recent_actions=tuple(recent_actions),
                 )
                 action = await _choose_action(
                     request,
@@ -259,13 +274,16 @@ async def investigate(
                     ):
                         can_show = partial(
                             _page_fits,
+                            action=action,
                             notebook=notebook,
                             outline=outline,
                             initial=initial,
                             reader=reader,
                             budget=budget,
                             count_tokens=count_tokens,
+                            shown=shown,
                             latest_search=latest_search,
+                            recent_actions=tuple(recent_actions),
                         )
                     result = execute_tool(
                         action,
@@ -281,8 +299,19 @@ async def investigate(
                     notebook, action, result, run_directory, presented=shown
                 )
                 pending_action = None
-                keys = _progress_keys(action, result, shown, search)
-                no_progress = 0 if keys - seen else no_progress + 1
+                step_page = _latest_page(result)
+                recent_actions.append(
+                    _action_summary(
+                        notebook.step_count,
+                        action,
+                        result,
+                        search,
+                        page=step_page,
+                    )
+                )
+                keys = _progress_keys(action, result, shown, search, page=step_page)
+                made_progress = bool(keys - seen)
+                no_progress = 0 if made_progress else no_progress + 1
                 seen.update(keys)
                 if (
                     isinstance(action, RequestFinishAction)
@@ -292,6 +321,18 @@ async def investigate(
                     outcome = result
                     break
                 latest_result = _result_brief(result)
+                latest_page = step_page
+                if not made_progress:
+                    latest_result = {
+                        **latest_result,
+                        "notice": (
+                            f"This step returned no new evidence or notes "
+                            f"(no-progress {no_progress}/{limits.max_no_progress_steps}). "
+                            "Do not repeat the same call; use next_cursor, open_clip "
+                            "with start_seconds, read_sources on unread matched IDs, "
+                            "try a different search, or call request_finish."
+                        ),
+                    }
                 if no_progress >= limits.max_no_progress_steps:
                     outcome = {
                         **last_review,
@@ -440,12 +481,15 @@ def _build_context(
     count_tokens: TokenCounter,
     reader: EvidenceReader,
     latest_result: Record | None = None,
+    latest_page: EvidencePage | None = None,
     latest_search: SearchResult | None = None,
+    recent_actions: tuple[Record, ...] = (),
     max_candidates: int = 8,
-    max_source_matches: int = 2,
+    max_source_matches: int = 4,
 ) -> tuple[GenerationRequest, tuple[EvidenceView, ...]]:
     """Build a decision request and return the evidence views attached to it."""
-    page = _latest_page(latest_result)
+    page = latest_page if latest_page is not None else _latest_page(latest_result)
+    page_views = page.views if page is not None else ()
 
     request = build_decision_request(
         notebook,
@@ -457,10 +501,12 @@ def _build_context(
         max_source_matches=max_source_matches,
         latest_result=latest_result,
         latest_search=latest_search,
+        recent_actions=recent_actions,
         page=page,
         evidence_parts=reader.parts(page) if page is not None else (),
+        presented_sources=reader.fully_presented(notebook.presented + page_views),
     )
-    return request, page.views if page is not None else ()
+    return request, page_views
 
 
 async def _choose_action(
@@ -527,14 +573,24 @@ async def _choose_action(
             continue
 
         try:
-            return ActionRequest.model_validate_json(result.text).action
-        except ValidationError as error:
+            return _parse_action(result.text)
+        except (ValueError, ValidationError) as error:
             feedback = f"Invalid action arguments: {error}"[:600]
             last_error = error
 
     raise RuntimeError(
         f"Action selection failed after {max_attempts} attempts: {feedback}"
     ) from last_error
+
+
+def _parse_action(text: str) -> ToolAction:
+    data = json.loads(text)
+    if not isinstance(data, dict) or set(data) != {"action"}:
+        raise ValueError('Expected a JSON object with a single "action" key.')
+    # Use validate_json so strict=True contracts accept JSON arrays for tuple fields.
+    return _ACTION_ADAPTER.validate_json(
+        json.dumps(data["action"], ensure_ascii=False, allow_nan=False)
+    )
 
 
 def _action_attempt(
@@ -702,6 +758,8 @@ def _progress_keys(
     result: Record,
     shown: tuple[EvidenceView, ...],
     search: SearchResult | None = None,
+    *,
+    page: EvidencePage | None = None,
 ) -> set[str]:
     """Recognize new content, ignoring score changes and note update timestamps."""
     keys = {"view:" + view.model_dump_json() for view in shown}
@@ -713,9 +771,11 @@ def _progress_keys(
                     f"match:{candidate.clip_id}:{match.channel}:{match.source_kind}:{match.source_id}"
                 )
     if result.get("status") == "ok":
-        page = _latest_page(result)
-        if page is not None:
-            keys.update("view:" + view.model_dump_json() for view in page.views)
+        resolved_page = page if page is not None else _latest_page(result)
+        if resolved_page is not None:
+            keys.update(
+                "view:" + view.model_dump_json() for view in resolved_page.views
+            )
         elif isinstance(action, WriteNotebookAction):
             keys.add(
                 "note:"
@@ -747,16 +807,30 @@ def _latest_page(result: Record | None) -> EvidencePage | None:
 def _page_fits(
     page: EvidencePage,
     *,
+    action: ToolAction,
     notebook: NotebookState,
     outline: VideoOutline,
     initial: InitialSearchResult,
     reader: EvidenceReader,
     budget: RequestBudget,
     count_tokens: TokenCounter,
+    shown: tuple[EvidenceView, ...] = (),
     latest_search: SearchResult | None = None,
+    recent_actions: tuple[Record, ...] = (),
 ) -> bool:
-    # An evidence-reading action advances the step, without changing notes.
-    upcoming = notebook.model_copy(update={"step_count": notebook.step_count + 1})
+    # Mirror the exact post-step state so the budget check is accurate and the
+    # immediately following _build_context call hits TokenCounterCache.
+    upcoming = notebook.model_copy(
+        update={
+            "step_count": notebook.step_count + 1,
+            "presented": tuple(dict.fromkeys(notebook.presented + shown)),
+        }
+    )
+    result = page_result(page)
+    upcoming_recent = (
+        *recent_actions,
+        _action_summary(upcoming.step_count, action, result, page=page),
+    )[-_MAX_RECENT_ACTIONS:]
 
     try:
         build_decision_request(
@@ -765,12 +839,95 @@ def _page_fits(
             initial,
             budget=budget,
             count_tokens=count_tokens,
-            latest_result=page_result(page),
+            latest_result=result,
             latest_search=latest_search,
+            recent_actions=upcoming_recent,
             page=page,
             evidence_parts=reader.parts(page),
+            presented_sources=reader.fully_presented(upcoming.presented + page.views),
         )
     except ContextBudgetError:
         return False
 
     return True
+
+
+def _load_recent_actions(
+    run_directory: Path,
+    run_id: object,
+    limit: int,
+) -> deque[Record]:
+    recent: deque[Record] = deque(maxlen=limit)
+    path = run_directory / "events.jsonl"
+    if not path.is_file():
+        return recent
+
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        event = NotebookEvent.model_validate_json(line)
+        if event.run_id == run_id:
+            recent.append(_action_summary(event.step_count, event.action, event.result))
+    return recent
+
+
+def _action_summary(
+    step: int,
+    action: ToolAction,
+    result: Record,
+    search: SearchResult | None = None,
+    *,
+    page: EvidencePage | None = None,
+) -> Record:
+    summary: Record = {
+        "step": step,
+        "tool": action.tool,
+        "status": result.get("status", "unknown"),
+    }
+
+    if isinstance(action, OpenClipAction):
+        summary["clip_id"] = action.clip_id
+        if action.start_seconds is not None:
+            summary["start_seconds"] = round(action.start_seconds, 1)
+        if action.cursor is not None:
+            summary["continued"] = True
+    elif isinstance(action, OpenNeighborAction):
+        summary["clip_id"] = action.clip_id
+        summary["direction"] = action.direction
+    elif isinstance(action, ReadSourcesAction):
+        summary["sources"] = [
+            f"{source.source_kind}:{source.source_id}" for source in action.sources[:6]
+        ]
+    elif isinstance(action, ReadOutlineAction):
+        if action.section_id is not None:
+            summary["section_id"] = action.section_id
+    elif isinstance(action, ReadNotebookAction):
+        if action.entry_id is not None:
+            summary["entry_id"] = action.entry_id
+    elif isinstance(action, WriteNotebookAction):
+        summary["kind"] = action.kind
+    elif isinstance(action, SearchAction):
+        summary["query"] = action.query[:80]
+        if search is not None:
+            summary["top_clips"] = [c.clip_id for c in search.candidates[:5]]
+        elif isinstance(result.get("search"), dict):
+            candidates = result["search"].get("candidates", [])
+            if isinstance(candidates, list):
+                summary["top_clips"] = [
+                    item["clip_id"]
+                    for item in candidates[:5]
+                    if isinstance(item, dict) and "clip_id" in item
+                ]
+
+    resolved_page = page if page is not None else _latest_page(result)
+    if resolved_page is not None:
+        frame_ids = {v.source_id for v in resolved_page.views if v.kind == "frame"}
+        cue_ids = {v.source_id for v in resolved_page.views if v.kind == "cue"}
+        if frame_ids:
+            summary["frames"] = compress_id_ranges(frame_ids)
+        if cue_ids:
+            summary["cues"] = compress_id_ranges(cue_ids)
+        if resolved_page.next_cursor is not None:
+            summary["has_more"] = True
+
+    return summary
